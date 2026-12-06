@@ -6,8 +6,39 @@ const mockSecureStore: Record<string, string> = {};
 
 // Mock fetch for testing
 const mockFetchResponses: Record<string, any> = {};
+let deadTunnelAlive = true;
+const probeLog: string[] = [];
+const endpointDelayMs: Record<string, number> = {};
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!ms) return Promise.resolve();
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    return Promise.reject(err);
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 (globalThis as any).fetch = async (url: string, options: any = {}) => {
+  probeLog.push(url);
+  for (const [pattern, delayMs] of Object.entries(endpointDelayMs)) {
+    if (url.includes(pattern)) {
+      await waitWithSignal(delayMs, options?.signal);
+    }
+  }
   if (url.includes('/resolve-host/')) {
     const hostId = url.split('/resolve-host/')[1];
     if (mockFetchResponses[`resolve:${hostId}`]) {
@@ -29,6 +60,26 @@ const mockFetchResponses: Record<string, any> = {};
         json: async () => ({ detail: 'Token invalid or expired' })
       };
     }
+    if (url.includes('192.168.1.77')) {
+      // Simulate captive portal or unrelated service returning 200 HTML
+      return {
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError('Unexpected token < in JSON');
+        }
+      };
+    }
+    if (url.includes('dead-tunnel.trycloudflare.com') && !deadTunnelAlive) {
+      return {
+        ok: false,
+        status: 404,
+        statusText: 'Not Found',
+        json: async () => {
+          throw new SyntaxError('Unexpected token < in JSON');
+        }
+      };
+    }
     if (url.includes('192.168.1.99') || url.includes('offline-server.com')) {
       throw new Error('Network error / connection refused');
     }
@@ -36,6 +87,33 @@ const mockFetchResponses: Record<string, any> = {};
       ok: true,
       status: 200,
       json: async () => ({ projects: ['agy', 'kookai-mobile'] })
+    };
+  }
+
+  if (url.includes('/api/non-json-404')) {
+    if (url.includes('dead-tunnel.trycloudflare.com')) {
+      return {
+        ok: false,
+        status: 404,
+        statusText: 'Not Found',
+        json: async () => {
+          throw new SyntaxError('Unexpected token < in JSON');
+        }
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ recovered: true })
+    };
+  }
+
+  if (url.includes('/api/usage-limits')) {
+    return {
+      ok: false,
+      status: 404,
+      statusText: 'Not Found',
+      json: async () => ({ detail: 'Usage profile not found' })
     };
   }
 
@@ -216,6 +294,170 @@ async function runTests() {
     throw new Error('removeServer failed to remove legacy server correctly');
   }
   console.log("✓ Phase 5 Token & Context Isolation test passed!");
+
+  // Test 6.5: Captive portal / non-JSON 200 on LAN falls through to WAN/broker
+  console.log("Testing non-JSON 200 rejection in testUrl and concurrent pingAllServers lock...");
+  const captiveLanServer: any = {
+    id: 'host_captive_lan',
+    name: 'Captive LAN Host',
+    hostId: 'host_captive_lan',
+    url: 'https://valid-wan.trycloudflare.com',
+    localIp: '192.168.1.77',
+    port: 8080,
+    token: 'token_captive_lan',
+    createdAt: Date.now(),
+    lastActive: Date.now(),
+    connectionState: 'offline'
+  };
+  await api.saveServer(captiveLanServer, false);
+  const captiveResolved = await api.getActiveBaseUrlForServer(captiveLanServer, true);
+  if (captiveResolved !== 'https://valid-wan.trycloudflare.com') {
+    throw new Error(`Expected non-JSON 200 LAN response to fall through to WAN, got ${captiveResolved}`);
+  }
+
+  // Concurrent pingAllServers must not lose any server or revert activeServerId
+  await api.setActiveServerId('host_office_456');
+  const concurrentResults = await api.pingAllServers();
+  if (!concurrentResults['host_office_456'] || !concurrentResults['host_captive_lan']) {
+    throw new Error('pingAllServers missing concurrent results');
+  }
+  const activeAfterConcurrentPing = await api.getActiveServer();
+  if (activeAfterConcurrentPing?.id !== 'host_office_456') {
+    throw new Error(`Expected activeServerId to remain host_office_456, got ${activeAfterConcurrentPing?.id}`);
+  }
+
+  // Test invalidateCachedBaseUrl
+  api.invalidateCachedBaseUrl('host_captive_lan');
+  const postInvalidate = await api.getActiveBaseUrlForServer(captiveLanServer, false);
+  if (postInvalidate !== 'https://valid-wan.trycloudflare.com') {
+    throw new Error(`Expected fresh resolution after invalidateCachedBaseUrl, got ${postInvalidate}`);
+  }
+
+  // Test non-JSON 404 in apiCall triggers forced refresh while JSON 404 fails fast
+  mockFetchResponses['resolve:host_nonjson_404'] = {
+    url: 'https://live-tunnel.trycloudflare.com',
+    local_ip: '192.168.1.99'
+  };
+  const nonJsonServer: any = {
+    id: 'host_nonjson_404',
+    name: 'Non-JSON 404 Host',
+    hostId: 'host_nonjson_404',
+    url: 'https://dead-tunnel.trycloudflare.com',
+    localIp: '192.168.1.99',
+    port: 8080,
+    token: 'token_nonjson',
+    createdAt: Date.now(),
+    lastActive: Date.now(),
+    connectionState: 'offline'
+  };
+  await api.saveServer(nonJsonServer, true);
+  // First cache dead-tunnel.trycloudflare.com while it is alive, then simulate tunnel rotation
+  deadTunnelAlive = true;
+  await api.getActiveBaseUrlForServer(nonJsonServer, true);
+  deadTunnelAlive = false;
+  const recoveredPayload = await api.apiCall('/api/non-json-404');
+  if (!recoveredPayload?.recovered) {
+    throw new Error(`Expected non-JSON 404 to trigger broker refresh and recover, got ${JSON.stringify(recoveredPayload)}`);
+  }
+
+  let json404Error: any = null;
+  try {
+    await api.apiCall('/api/usage-limits');
+  } catch (err) {
+    json404Error = err;
+  }
+  if (!json404Error || json404Error.status !== 404 || !/Usage profile not found/.test(json404Error.message)) {
+    throw new Error(`Expected JSON 404 to fail fast with API detail, got ${json404Error}`);
+  }
+
+  await api.removeServer('host_captive_lan');
+  await api.removeServer('host_nonjson_404');
+  console.log("✓ Phase 6 hardening tests passed!");
+
+  // Test 6.6: Parallel LAN/WAN probing, LAN preference grace, coalescing, and skipServerIds
+  console.log("Testing Phase 7: Parallel LAN/WAN race, coalescing, and skipServerIds...");
+
+  // 1) Stalled LAN (1500ms) + fast WAN (30ms) resolves WAN in < 600ms
+  endpointDelayMs['192.168.1.201'] = 1500;
+  endpointDelayMs['fast-wan-race.trycloudflare.com'] = 30;
+  const stalledLanServer: any = {
+    id: 'host_stalled_lan',
+    name: 'Stalled LAN Host',
+    hostId: 'host_stalled_lan',
+    url: 'https://fast-wan-race.trycloudflare.com',
+    localIp: '192.168.1.201',
+    port: 8080,
+    token: 'token_stalled_lan',
+    createdAt: Date.now(),
+    lastActive: Date.now(),
+    connectionState: 'offline'
+  };
+  await api.saveServer(stalledLanServer, false);
+  const tRaceStart = Date.now();
+  const raceWinner = await api.getActiveBaseUrlForServer(stalledLanServer, true);
+  const raceElapsed = Date.now() - tRaceStart;
+  if (raceWinner !== 'https://fast-wan-race.trycloudflare.com') {
+    throw new Error(`Expected WAN winner when LAN stalls, got ${raceWinner}`);
+  }
+  if (raceElapsed >= 600) {
+    throw new Error(`Expected parallel WAN fallback < 600ms, took ${raceElapsed}ms`);
+  }
+  delete endpointDelayMs['192.168.1.201'];
+  delete endpointDelayMs['fast-wan-race.trycloudflare.com'];
+
+  // 2) Fast LAN (25ms) + slightly faster WAN (5ms) still prefers LAN within grace window
+  endpointDelayMs['192.168.1.202'] = 25;
+  endpointDelayMs['wan-prefer-lan.trycloudflare.com'] = 5;
+  const preferLanServer: any = {
+    id: 'host_prefer_lan',
+    name: 'Prefer LAN Host',
+    hostId: 'host_prefer_lan',
+    url: 'https://wan-prefer-lan.trycloudflare.com',
+    localIp: '192.168.1.202',
+    port: 8080,
+    token: 'token_prefer_lan',
+    createdAt: Date.now(),
+    lastActive: Date.now(),
+    connectionState: 'offline'
+  };
+  await api.saveServer(preferLanServer, false);
+  const lanWinner = await api.getActiveBaseUrlForServer(preferLanServer, true);
+  if (lanWinner !== 'http://192.168.1.202:8080') {
+    throw new Error(`Expected LAN preference grace to pick LAN, got ${lanWinner}`);
+  }
+  delete endpointDelayMs['192.168.1.202'];
+  delete endpointDelayMs['wan-prefer-lan.trycloudflare.com'];
+
+  // 3) Concurrent apiCall() calls on cold cache coalesce into a single URL probe per endpoint
+  api.invalidateCachedBaseUrl('host_prefer_lan');
+  await api.setActiveServerId('host_prefer_lan');
+  endpointDelayMs['192.168.1.202'] = 40;
+  endpointDelayMs['wan-prefer-lan.trycloudflare.com'] = 40;
+  probeLog.length = 0;
+  await Promise.all([
+    api.apiCall('/api/chat-history'),
+    api.apiCall('/api/harness/profiles'),
+  ]);
+  const lanProbes = probeLog.filter((u) => u.includes('192.168.1.202:8080/api/projects'));
+  if (lanProbes.length !== 1) {
+    throw new Error(`Expected concurrent apiCall to coalesce into 1 LAN probe, saw ${lanProbes.length}`);
+  }
+  delete endpointDelayMs['192.168.1.202'];
+  delete endpointDelayMs['wan-prefer-lan.trycloudflare.com'];
+
+  // 4) pingAllServers({ skipServerIds }) skips the specified server ID
+  probeLog.length = 0;
+  const skipResults = await api.pingAllServers({ skipServerIds: ['host_prefer_lan'] });
+  if (skipResults['host_prefer_lan']) {
+    throw new Error('Expected host_prefer_lan to be skipped in pingAllServers');
+  }
+  if (probeLog.some((u) => u.includes('192.168.1.202'))) {
+    throw new Error('Expected skipped server not to be probed');
+  }
+
+  await api.removeServer('host_stalled_lan');
+  await api.removeServer('host_prefer_lan');
+  console.log("✓ Phase 7 parallel probe, coalescing, and skip tests passed!");
 
   console.log("=== ALL MULTI-SERVER TESTS PASSED SUCCESSFULLY! 🎉 ===");
 }

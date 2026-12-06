@@ -3,7 +3,7 @@ import { StyleSheet, Text, View, TextInput, TouchableOpacity, ScrollView, Activi
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import * as SecureStore from 'expo-secure-store';
-import { apiCall, clearConnection, uploadMedia, loadConnection, getActiveBaseUrl, ServerNode, getSavedServers, getActiveServer, setActiveServerId, updateServerAlias, removeServer, pingAllServers } from '../utils/api';
+import { apiCall, clearConnection, uploadMedia, loadConnection, getActiveBaseUrl, getCachedBaseUrl, invalidateCachedBaseUrl, ServerNode, getSavedServers, getActiveServer, setActiveServerId, updateServerAlias, removeServer, pingAllServers } from '../utils/api';
 import ServerSwitcherModal from '../components/ServerSwitcherModal';
 import PairingScreen from './PairingScreen';
 import { getPromptAttachments, PromptAttachment } from '../utils/promptAttachments';
@@ -1260,9 +1260,10 @@ const [selectedTarget, setSelectedTarget] = useState(DEFAULT_EXECUTION_TARGET);
 const [selectedSpeechLang, setSelectedSpeechLang] = useState("th-TH");
 const [selectedThemeMode, setSelectedThemeMode] = useState<ThemeMode>("system");
 const [selectedFontSize, setSelectedFontSize] = useState<number>(14);
-const [selectedProject, setSelectedProject] = useState("agy");
-const [projects, setProjects] = useState<string[]>(["agy"]);
+const [selectedProject, setSelectedProject] = useState("");
+const [projects, setProjects] = useState<string[]>([]);
 const [loadingProjects, setLoadingProjects] = useState(false);
+const [projectLoadError, setProjectLoadError] = useState('');
 const [expandedProjects, setExpandedProjects] = useState<{ [key: string]: boolean }>({});
 
 const [activeServer, setActiveServer] = useState<ServerNode | null>(null);
@@ -1355,9 +1356,10 @@ const [isRecordingAudio, setIsRecordingAudio] = useState(false);
   const messagesRef = useRef<Message[]>([]);
   const loadingRef = useRef(false);
   const activeConvoIdRef = useRef('');
-  const activeConvoProjectRef = useRef('agy');
+  const activeConvoProjectRef = useRef('');
   const activeConvoProviderRef = useRef<AgentProvider>('agy');
-  const selectedProjectRef = useRef('agy');
+  const selectedProjectRef = useRef('');
+  const projectsRef = useRef<string[]>([]);
   const queuedPromptsRef = useRef<QueuedPrompt[]>([]);
   const pendingConversationScrollRef = useRef(false);
   const usageLimitControllerRef = useRef<AbortController | null>(null);
@@ -1369,6 +1371,8 @@ const [isRecordingAudio, setIsRecordingAudio] = useState(false);
   const taskPollBusyRef = useRef(false);
   const convoViewSeqRef = useRef(0);
   const savedConvoIdRef = useRef<string | null>(null);
+  const selectedModelRef = useRef<string>(selectedModel);
+  const pendingSavedModelRef = useRef<string | null>(null);
 
   // Sidebar expand/collapse state & animation
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
@@ -1438,21 +1442,18 @@ return /Cannot reach (?:host|server)|No paired connection|Network request failed
 };
 
 const callHostApi = async (endpoint: string, options: RequestInit = {}) => {
-try {
-const data = await apiCall(endpoint, options);
-setIsConnected(true);
-const conn = await loadConnection();
-if (conn) {
-const currentUrl = await getActiveBaseUrl(conn);
-if (currentUrl && currentUrl !== hostBaseUrl) {
-setHostBaseUrl(currentUrl);
-}
-}
-return data;
-} catch (err) {
-setIsConnected(!isConnectionError(err));
-throw err;
-}
+  try {
+    const data = await apiCall(endpoint, options);
+    setIsConnected(true);
+    const activeUrl = getCachedBaseUrl(activeServer?.id);
+    if (activeUrl && activeUrl !== hostBaseUrl) {
+      setHostBaseUrl(activeUrl);
+    }
+    return data;
+  } catch (err) {
+    setIsConnected(!isConnectionError(err));
+    throw err;
+  }
 };
 
 const updateActiveConversation = (
@@ -1516,6 +1517,8 @@ const applySelectedModel = (modelName: string) => {
     setActiveConvoProvider(nextModel.provider);
   }
 
+  pendingSavedModelRef.current = null;
+  selectedModelRef.current = modelName;
   setSelectedModel(modelName);
   SecureStore.setItemAsync(PREFERENCE_KEYS.model, modelName).catch((err) => {
     console.error("Error saving selected model preference:", err);
@@ -1531,7 +1534,18 @@ const applyModelCatalog = (catalog: ModelCatalog) => {
     : nextModels[0].value;
   setModelsList(nextModels);
   setModelCatalogVersion(catalog.catalog_version);
-  if (!nextModels.some((model) => model.value === selectedModel)) {
+
+  const pendingSaved = pendingSavedModelRef.current;
+  if (pendingSaved && nextModels.some((model) => model.value === pendingSaved)) {
+    pendingSavedModelRef.current = null;
+    selectedModelRef.current = pendingSaved;
+    setSelectedModel(pendingSaved);
+    setDraftSettingsModel(pendingSaved);
+    return;
+  }
+
+  if (!nextModels.some((model) => model.value === selectedModelRef.current)) {
+    selectedModelRef.current = activeDefaultModel;
     setSelectedModel(activeDefaultModel);
     setDraftSettingsModel(activeDefaultModel);
   }
@@ -1551,6 +1565,10 @@ const refreshModelCatalog = async () => {
     return false;
   }
 };
+
+useEffect(() => {
+  selectedModelRef.current = selectedModel;
+}, [selectedModel]);
 
 useEffect(() => {
 messagesRef.current = messages;
@@ -1576,6 +1594,10 @@ activeConvoProviderRef.current = activeConvoProvider;
 useEffect(() => {
 selectedProjectRef.current = selectedProject;
 }, [selectedProject]);
+
+useEffect(() => {
+projectsRef.current = projects;
+}, [projects]);
 
 useEffect(() => {
   return () => {
@@ -1628,9 +1650,15 @@ useEffect(() => {
         ? savedModel
         : activeDefaultModel;
       if (savedModel && activeModelsList.some((model) => model.value === savedModel)) {
+        pendingSavedModelRef.current = null;
+        selectedModelRef.current = savedModel;
         setSelectedModel(savedModel);
         setDraftSettingsModel(savedModel);
       } else {
+        if (savedModel) {
+          pendingSavedModelRef.current = savedModel;
+        }
+        selectedModelRef.current = effectiveModel;
         setSelectedModel(effectiveModel);
         setDraftSettingsModel(effectiveModel);
       }
@@ -1705,37 +1733,81 @@ useEffect(() => {
 
   useEffect(() => {
     let isMounted = true;
+    const INITIAL_WORKSPACE_UNLOCK_TIMEOUT_MS = 2500;
 
     const initializeChat = async () => {
       setIsInitializingChat(true);
-      try {
-        const cachedCatalog = await readCachedModelCatalog();
-        if (cachedCatalog && isMounted) {
-          applyModelCatalog(cachedCatalog);
-        }
-        if (isMounted) {
-          await refreshModelCatalog();
-        }
-        await loadSavedPreferences();
-        const conn = await loadConnection();
-        if (conn) {
-          const url = await getActiveBaseUrl(conn);
-          if (url && isMounted) {
-            setHostBaseUrl(url);
-          }
-          if (conn.token && isMounted) {
-            setAuthToken(conn.token);
-          }
-        }
-        await refreshServerList();
-        await loadProjects();
-        await loadConversations();
-        const resolvedProfileId = await loadHarnessProfiles();
-        fetchUsageLimits(resolvedProfileId);
-        await checkAndAttachActiveTask();
-      } finally {
+      const unlockTimer = setTimeout(() => {
         if (isMounted) {
           setIsInitializingChat(false);
+        }
+      }, INITIAL_WORKSPACE_UNLOCK_TIMEOUT_MS);
+
+      try {
+        // Phase 0: Local storage reads in parallel (no network I/O)
+        const [cachedCatalog, , conn, servers, currentActive] = await Promise.all([
+          readCachedModelCatalog(),
+          loadSavedPreferences(),
+          loadConnection(),
+          getSavedServers(),
+          getActiveServer(),
+        ]);
+
+        if (!isMounted) return;
+        if (cachedCatalog) {
+          applyModelCatalog(cachedCatalog);
+        }
+        setSavedServers(servers);
+        setActiveServer(currentActive);
+        if (conn?.token) {
+          setAuthToken(conn.token);
+        }
+
+        // Phase 1: Resolve active base URL once (LAN + WAN probed concurrently)
+        const activeUrl = conn ? await getActiveBaseUrl(conn) : null;
+        if (!isMounted) return;
+
+        if (!activeUrl) {
+          setIsConnected(false);
+          setIsInitializingChat(false);
+          void refreshServerList();
+          return;
+        }
+
+        setHostBaseUrl(activeUrl);
+        setIsConnected(true);
+
+        // Phase 2: Fetch workspace projects & conversations (plus speculative saved conversation) in parallel
+        const savedCid = savedConvoIdRef.current;
+        const prefetchedSavedConvo = (savedCid && !savedCid.startsWith('temp_'))
+          ? {
+              id: savedCid,
+              promise: apiCall(`/api/conversation/${savedCid}`).catch(() => null),
+            }
+          : undefined;
+
+        const projectsPromise = loadProjects();
+        const conversationsPromise = loadConversations(true, {
+          prefetchedSavedConvo,
+          waitForProjects: projectsPromise,
+        });
+
+        await Promise.all([projectsPromise, conversationsPromise]);
+      } finally {
+        clearTimeout(unlockTimer);
+        if (isMounted) {
+          setIsInitializingChat(false);
+        }
+        // Phase 4: Non-blocking background hydration after workspace is interactive
+        if (isMounted) {
+          void refreshModelCatalog();
+          void checkAndAttachActiveTask();
+          void loadHarnessProfiles().then((resolvedProfileId) => {
+            if (isMounted) {
+              fetchUsageLimits(resolvedProfileId);
+            }
+          });
+          void refreshServerList({ skipActivePing: true });
         }
       }
     };
@@ -1756,6 +1828,9 @@ useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextAppState) => {
       if (nextAppState === 'active') {
         void refreshServerList();
+        if (projectsRef.current.length === 0) {
+          void loadProjects();
+        }
         checkAndAttachActiveTask();
         fetchUsageLimits();
       }
@@ -1808,16 +1883,35 @@ useEffect(() => {
               }
             });
             if (response.status === 200) {
-              console.log("Auto-reconnected successfully to base URL:", baseUrl);
-              setHostBaseUrl(baseUrl);
-              setIsConnected(true);
-              void refreshServerList();
-              // Reload projects, profiles, and conversations list
-              void loadProjects();
-              void loadHarnessProfiles();
-              loadConversations(true);
-              fetchUsageLimits();
-              refreshModelCatalog();
+              const data = await response.json().catch(() => null);
+              if (data && Array.isArray(data.projects)) {
+                console.log("Auto-reconnected successfully to base URL:", baseUrl);
+                setHostBaseUrl(baseUrl);
+                setIsConnected(true);
+                setProjectLoadError('');
+                const list = normalizeProjectList(data.projects);
+                projectsRef.current = list;
+                setProjects(list);
+                if (list.length > 0) {
+                  const targetProject = selectedProjectRef.current;
+                  if (targetProject && list.includes(targetProject)) {
+                    setSelectedProject(targetProject);
+                  } else {
+                    setSelectedProject(list[0]);
+                    selectedProjectRef.current = list[0];
+                    SecureStore.setItemAsync(PREFERENCE_KEYS.project, list[0]).catch(() => {});
+                  }
+                } else {
+                  setSelectedProject('');
+                  selectedProjectRef.current = '';
+                }
+                void refreshServerList();
+                // Reload profiles, and conversations list
+                void loadHarnessProfiles();
+                loadConversations(true);
+                fetchUsageLimits();
+                refreshModelCatalog();
+              }
             }
           }
         }
@@ -1932,22 +2026,51 @@ setIsSettingsModalOpen(false);
 fetchUsageLimits();
 };
 
-  const refreshServerList = async () => {
+  const normalizeProjectList = (rawProjects: unknown): string[] => {
+    if (!Array.isArray(rawProjects)) return [];
+    return rawProjects.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+  };
+
+  const formatProjectLoadError = (err: unknown, serverName?: string): string => {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (/401|unauthorized|token/i.test(raw)) {
+      return `Authentication failed on "${serverName || 'host'}". The pairing token may be expired or revoked — please re-pair this server.`;
+    }
+    if (/No paired connection/i.test(raw)) {
+      return 'No paired server connection found. Pair a server to load projects.';
+    }
+    return raw || `Could not load projects from "${serverName || 'host'}".`;
+  };
+
+  const refreshServerList = async (options?: { skipActivePing?: boolean }) => {
     const servers = await getSavedServers();
     const currentActive = await getActiveServer();
     setSavedServers(servers);
     setActiveServer(currentActive);
 
-    if (servers.length > 0) {
+    const skipServerIds = options?.skipActivePing && currentActive ? [currentActive.id] : [];
+    const serversToPing = skipServerIds.length > 0
+      ? servers.filter((s) => !skipServerIds.includes(s.id))
+      : servers;
+
+    if (serversToPing.length > 0) {
       const prevUrl = currentActive?.url || '';
-      void pingAllServers().then(async () => {
+      void pingAllServers({ skipServerIds }).then(async () => {
         const updatedServers = await getSavedServers();
         const updatedActive = await getActiveServer();
         setSavedServers(updatedServers);
         setActiveServer(updatedActive);
-        if (updatedActive && updatedActive.url && updatedActive.url !== prevUrl) {
-          setHostBaseUrl(updatedActive.url);
-          fetchUsageLimits();
+        if (updatedActive && (updatedActive.connectionState === 'local' || updatedActive.connectionState === 'wan')) {
+          setIsConnected(true);
+          if (updatedActive.url && updatedActive.url !== prevUrl) {
+            setHostBaseUrl(updatedActive.url);
+            fetchUsageLimits();
+          }
+          if (projectsRef.current.length === 0 || updatedActive.url !== prevUrl) {
+            void loadProjects();
+          }
+        } else if (updatedActive && updatedActive.connectionState === 'offline') {
+          setIsConnected(false);
         }
       });
     }
@@ -1960,6 +2083,15 @@ fetchUsageLimits();
 
     // Context Reset (Task 5.1 & 5.2)
     convoViewSeqRef.current += 1;
+    setIsMultiProjectMode(false);
+    setSelectedBatchProjects([]);
+    projectsRef.current = [];
+    setProjects([]);
+    setProjectLoadError('');
+    setSelectedProject('');
+    selectedProjectRef.current = '';
+    setActiveConvoProject('');
+    activeConvoProjectRef.current = '';
     setMessages([]);
     setLocalAttachments([]);
     setQueuedPrompts([]);
@@ -1975,13 +2107,17 @@ fetchUsageLimits();
 
     try {
       const data = await apiCall('/api/projects');
-      const list = Array.isArray(data.projects) && data.projects.length > 0 ? data.projects : ["agy"];
+      setIsConnected(true);
+      const list = normalizeProjectList(data?.projects);
+      projectsRef.current = list;
       setProjects(list);
-      setSelectedProject(list[0]);
-      selectedProjectRef.current = list[0];
-      setActiveConvoProject(list[0]);
-      activeConvoProjectRef.current = list[0];
-      SecureStore.setItemAsync(PREFERENCE_KEYS.project, list[0]).catch(() => {});
+      if (list.length > 0) {
+        setSelectedProject(list[0]);
+        selectedProjectRef.current = list[0];
+        setActiveConvoProject(list[0]);
+        activeConvoProjectRef.current = list[0];
+        SecureStore.setItemAsync(PREFERENCE_KEYS.project, list[0]).catch(() => {});
+      }
       await loadConversations(true);
       await loadHarnessProfiles();
       fetchUsageLimits(null);
@@ -1989,6 +2125,8 @@ fetchUsageLimits();
       showToast(`Switched to "${server.name}"`);
     } catch (err) {
       console.error("Error switching server:", err);
+      setIsConnected(false);
+      setProjectLoadError(formatProjectLoadError(err, server.name));
       showToast(`Error connecting to server ${server.name}`);
     } finally {
       setLoadingWorkspaces(false);
@@ -2035,22 +2173,39 @@ fetchUsageLimits();
     showToast("Server alias updated");
   };
 
-  const loadProjects = async () => {
+  const loadProjects = async (options?: { forceRefresh?: boolean }) => {
     setLoadingProjects(true);
+    setProjectLoadError('');
     try {
+      if (options?.forceRefresh) {
+        invalidateCachedBaseUrl(activeServer?.id);
+      }
       const data = await callHostApi('/api/projects');
-      const list = Array.isArray(data.projects) && data.projects.length > 0 ? data.projects : ["agy"];
+      const list = normalizeProjectList(data?.projects);
+      projectsRef.current = list;
       setProjects(list);
-      const targetProject = selectedProjectRef.current;
-      if (targetProject && list.includes(targetProject)) {
-        setSelectedProject(targetProject);
+      if (list.length > 0) {
+        const targetProject = selectedProjectRef.current;
+        if (targetProject && list.includes(targetProject)) {
+          setSelectedProject(targetProject);
+        } else {
+          setSelectedProject(list[0]);
+          selectedProjectRef.current = list[0];
+          SecureStore.setItemAsync(PREFERENCE_KEYS.project, list[0]).catch(() => {});
+        }
+        setSelectedBatchProjects((prev) => prev.filter((p) => list.includes(p)));
+        if (list.length <= 1) {
+          setIsMultiProjectMode(false);
+        }
       } else {
-        setSelectedProject(list[0]);
-        selectedProjectRef.current = list[0];
-        SecureStore.setItemAsync(PREFERENCE_KEYS.project, list[0]).catch(() => {});
+        setSelectedProject('');
+        selectedProjectRef.current = '';
+        setIsMultiProjectMode(false);
+        setSelectedBatchProjects([]);
       }
     } catch (err) {
       console.error("Error loading projects:", err);
+      setProjectLoadError(formatProjectLoadError(err, activeServer?.name));
     } finally {
       setLoadingProjects(false);
     }
@@ -2067,7 +2222,7 @@ setNewProjectError('');
 const openProjectModal = () => {
 setNewProjectError('');
 setIsProjectModalOpen(true);
-loadProjects();
+void loadProjects({ forceRefresh: !isConnected || projectsRef.current.length === 0 });
 };
 
 const handleCreateProject = async () => {
@@ -2090,9 +2245,11 @@ body: JSON.stringify({ name }),
 });
 const createdProject = typeof data.project === 'string' ? data.project : name;
 const updatedProjects = Array.isArray(data.projects)
-? data.projects
+? normalizeProjectList(data.projects)
 : [...projects, createdProject];
+projectsRef.current = updatedProjects;
 setProjects(updatedProjects);
+setProjectLoadError('');
 setNewProjectName('');
 setIsNewProjectFormOpen(false);
 handleSelectProject(createdProject);
@@ -2359,7 +2516,13 @@ setCreatingProject(false);
     }
   };
 
-const loadConversations = async (autoSelect = true) => {
+const loadConversations = async (
+  autoSelect = true,
+  options?: {
+    prefetchedSavedConvo?: { id: string; promise: Promise<any> };
+    waitForProjects?: Promise<void>;
+  }
+) => {
   if (autoSelect) {
     setLoadingConvList(true);
   }
@@ -2369,12 +2532,21 @@ const loadConversations = async (autoSelect = true) => {
     setConversations(list);
 
     // Auto-select conversation on initial load: attempt saved conversation first, fallback to current project's conversation or fresh chat
-    if (autoSelect && !activeConvoIdRef.current) {
+    if (autoSelect && !activeConvoIdRef.current && messagesRef.current.length === 0) {
       const targetSavedId = savedConvoIdRef.current;
       const targetConvo = targetSavedId ? list.find((c: Conversation) => c.id === targetSavedId) : null;
       if (targetConvo) {
-        await selectConversation(targetConvo.id, targetConvo.project, false);
+        const prefetchedPromise = (
+          options?.prefetchedSavedConvo
+          && options.prefetchedSavedConvo.id === targetConvo.id
+        )
+          ? options.prefetchedSavedConvo.promise
+          : undefined;
+        await selectConversation(targetConvo.id, targetConvo.project, false, prefetchedPromise);
       } else {
+        if (!selectedProjectRef.current && options?.waitForProjects) {
+          await options.waitForProjects;
+        }
         const currentProj = selectedProjectRef.current;
         const matchingConvo = list.find((c: Conversation) => c.project === currentProj);
         if (matchingConvo) {
@@ -2393,7 +2565,12 @@ const loadConversations = async (autoSelect = true) => {
   }
 };
 
-const selectConversation = async (cid: string, projectName?: string, updateModelPreference = false) => {
+const selectConversation = async (
+  cid: string,
+  projectName?: string,
+  updateModelPreference = false,
+  prefetchedDataPromise?: Promise<any>
+) => {
   const mySeq = ++convoViewSeqRef.current;
   const selectedConversation = conversations.find((convo) => convo.id === cid);
   const conversationProject = projectName || selectedConversation?.project;
@@ -2430,7 +2607,8 @@ const selectConversation = async (cid: string, projectName?: string, updateModel
   syncActiveViewTaskState(cid);
   setLoadingState(true);
   try {
-    const data = await callHostApi(`/api/conversation/${cid}`);
+    const prefetched = prefetchedDataPromise ? await prefetchedDataPromise : null;
+    const data = prefetched ?? await callHostApi(`/api/conversation/${cid}`);
     if (convoViewSeqRef.current !== mySeq || activeConvoIdRef.current !== cid) {
       return;
     }
@@ -2444,6 +2622,8 @@ const selectConversation = async (cid: string, projectName?: string, updateModel
       updateActiveConversation(cid, resolvedProject, resolvedProvider);
     }
     if (data.model && getModelOption(data.model)) {
+      selectedModelRef.current = data.model;
+      pendingSavedModelRef.current = null;
       setSelectedModel(data.model);
       if (updateModelPreference) {
         SecureStore.setItemAsync(PREFERENCE_KEYS.model, data.model).catch(() => {});
@@ -2495,7 +2675,8 @@ const selectConversation = async (cid: string, projectName?: string, updateModel
   setIsMultiProjectMode(false);
   setSelectedBatchProjects([]);
   const project = selectedProjectRef.current || selectedProject;
-  const newId = `temp_${project}_${Math.random().toString(36).substring(2, 11)}`;
+  const safeProj = (project || 'agy').replace(/[^a-zA-Z0-9_-]/g, '').substring(0, 30) || 'agy';
+  const newId = `temp_${safeProj}_${Math.random().toString(36).substring(2, 11)}`;
   updateActiveConversation(newId, project, getModelOption(selectedModel)?.provider || 'agy');
   updateMessages([]);
   syncActiveViewTaskState(newId);
@@ -2507,6 +2688,8 @@ const selectConversation = async (cid: string, projectName?: string, updateModel
       && savedModel
       && activeModelsList.some((m) => m.value === savedModel)
     ) {
+      selectedModelRef.current = savedModel;
+      pendingSavedModelRef.current = null;
       setSelectedModel(savedModel);
       const savedProvider = getModelOption(savedModel)?.provider || 'agy';
       activeConvoProviderRef.current = savedProvider;
@@ -2540,7 +2723,8 @@ const handleSelectProject = (project: string) => {
 };
 
 const ensureActiveConversationForContext = () => {
-const conversationId = activeConvoId || `temp_${selectedProject}_${Math.random().toString(36).substring(2, 11)}`;
+const safeProj = (selectedProject || 'agy').replace(/[^a-zA-Z0-9_-]/g, '').substring(0, 30) || 'agy';
+const conversationId = activeConvoId || `temp_${safeProj}_${Math.random().toString(36).substring(2, 11)}`;
 if (!activeConvoId) {
 updateActiveConversation(conversationId, selectedProject, getModelOption(selectedModel)?.provider || 'agy');
 }
@@ -4049,6 +4233,7 @@ setQueuedPromptList(nextQueue);
             style={styles.serverHeaderSelector}
             onPress={() => {
               void refreshServerList();
+              void loadProjects({ forceRefresh: !isConnected });
               setIsServerSwitcherOpen(true);
             }}
             activeOpacity={0.7}
@@ -4070,7 +4255,7 @@ setQueuedPromptList(nextQueue);
               <Text style={[styles.headerWorkspaceSub, { color: theme.textSecondary }]} numberOfLines={1}>
                 {isMultiProjectMode && selectedBatchProjects.length > 1
                   ? `${selectedBatchProjects.length} Projects Selected`
-                  : selectedProject}
+                  : (selectedProject || (isConnected ? 'No project' : 'Offline'))}
               </Text>
             </View>
             <Text style={[styles.headerChevron, { color: theme.textSecondary }]}>▼</Text>
@@ -4591,7 +4776,7 @@ setQueuedPromptList(nextQueue);
                 >
                   {isMultiProjectMode && selectedBatchProjects.length > 1
                     ? `${selectedBatchProjects.length} Projects`
-                    : selectedProject}
+                    : (selectedProject || (isConnected ? 'Select project' : 'Offline'))}
                 </Text>
                 <Text style={{ color: theme.textSecondary, fontSize: 8, marginLeft: 4 }}>▼</Text>
               </TouchableOpacity>
@@ -5088,38 +5273,83 @@ setQueuedPromptList(nextQueue);
             <ScrollView style={styles.bottomSheetList}>
               {loadingProjects ? (
                 <ActivityIndicator size="small" color={theme.accent} style={{ marginVertical: 18 }} />
-              ) : projects.length > 0 ? (
-                projects.map((project) => {
-                  const isChecked = selectedBatchProjects.includes(project);
-                  const isActive = isMultiProjectMode ? isChecked : (selectedProject === project);
-                  const runningCount = runningTasks.filter((t) => t.workspace === project).length;
-                  return (
-                    <TouchableOpacity
-                      key={project}
-                      style={[
-                        styles.modalItem,
-                        isActive && { backgroundColor: theme.bgActive },
-                        creatingProject && styles.projectItemDisabled,
-                      ]}
-                      disabled={creatingProject}
-                      onPress={() => handleSelectProject(project)}
-                    >
-                      <View style={styles.modelInfo}>
-                        <Text style={[styles.modelName, { color: theme.textPrimary }, isActive && { fontWeight: '700' }]}>
-                          {project}{runningCount > 0 ? `  •  ${runningCount} running` : ''}
-                        </Text>
-                        <Text style={[styles.modelDesc, { color: theme.textSecondary }]}>
-                          {isMultiProjectMode ? 'Tap to include in parallel dispatch' : 'Run new messages in this workspace'}
-                        </Text>
-                      </View>
-                      {isActive && <Text style={{ color: theme.accent, fontSize: 16, fontWeight: '700' }}>✓</Text>}
-                    </TouchableOpacity>
-                  );
-                })
               ) : (
-                <Text style={[styles.emptyProjectText, { color: theme.textMuted }]}>
-                  No projects yet. Create your first project above.
-                </Text>
+                <>
+                  {projectLoadError ? (
+                    <View
+                      style={[
+                        styles.projectErrorCard,
+                        {
+                          backgroundColor: isDark ? 'rgba(248, 113, 113, 0.10)' : 'rgba(239, 68, 68, 0.08)',
+                          borderColor: theme.statusRed,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.projectErrorTitle, { color: theme.statusRed }]}>
+                        Cannot load projects from {activeServer?.name || 'host server'}
+                      </Text>
+                      <Text style={[styles.projectErrorMessage, { color: theme.textSecondary }]}>
+                        {projectLoadError}
+                      </Text>
+                      <View style={styles.projectErrorActions}>
+                        <TouchableOpacity
+                          style={[styles.projectErrorPrimaryBtn, { backgroundColor: theme.accent }]}
+                          onPress={() => void loadProjects({ forceRefresh: true })}
+                        >
+                          <Text style={styles.projectErrorPrimaryText}>Retry</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[
+                            styles.projectErrorSecondaryBtn,
+                            { borderColor: theme.borderColor, backgroundColor: theme.bgSecondary },
+                          ]}
+                          onPress={() => {
+                            closeProjectModal();
+                            void refreshServerList();
+                            setIsServerSwitcherOpen(true);
+                          }}
+                        >
+                          <Text style={[styles.projectErrorSecondaryText, { color: theme.textPrimary }]}>
+                            Servers / Pair
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  ) : null}
+                  {projects.length > 0 ? (
+                    projects.map((project) => {
+                      const isChecked = selectedBatchProjects.includes(project);
+                      const isActive = isMultiProjectMode ? isChecked : (selectedProject === project);
+                      const runningCount = runningTasks.filter((t) => t.workspace === project).length;
+                      return (
+                        <TouchableOpacity
+                          key={project}
+                          style={[
+                            styles.modalItem,
+                            isActive && { backgroundColor: theme.bgActive },
+                            creatingProject && styles.projectItemDisabled,
+                          ]}
+                          disabled={creatingProject}
+                          onPress={() => handleSelectProject(project)}
+                        >
+                          <View style={styles.modelInfo}>
+                            <Text style={[styles.modelName, { color: theme.textPrimary }, isActive && { fontWeight: '700' }]}>
+                              {project}{runningCount > 0 ? `  •  ${runningCount} running` : ''}
+                            </Text>
+                            <Text style={[styles.modelDesc, { color: theme.textSecondary }]}>
+                              {isMultiProjectMode ? 'Tap to include in parallel dispatch' : 'Run new messages in this workspace'}
+                            </Text>
+                          </View>
+                          {isActive && <Text style={{ color: theme.accent, fontSize: 16, fontWeight: '700' }}>✓</Text>}
+                        </TouchableOpacity>
+                      );
+                    })
+                  ) : !projectLoadError ? (
+                    <Text style={[styles.emptyProjectText, { color: theme.textMuted }]}>
+                      No projects yet. Create your first project above.
+                    </Text>
+                  ) : null}
+                </>
               )}
             </ScrollView>
             {isMultiProjectMode && (
@@ -5381,11 +5611,13 @@ setQueuedPromptList(nextQueue);
                 </View>
                 <View style={styles.diagnosticRow}>
                   <Text style={[styles.diagnosticLabel, { color: theme.textSecondary }]}>Connection</Text>
-                  <Text style={[styles.diagnosticValue, { color: theme.statusGreen }]}>Paired</Text>
+                  <Text style={[styles.diagnosticValue, { color: isConnected ? theme.statusGreen : theme.statusRed }]}>
+                    {isConnected ? 'Connected' : 'Offline / Unreachable'}
+                  </Text>
                 </View>
                 <View style={styles.diagnosticRow}>
                   <Text style={[styles.diagnosticLabel, { color: theme.textSecondary }]}>Current Project</Text>
-                  <Text style={[styles.diagnosticValue, { color: theme.textPrimary }]}>{selectedProject}</Text>
+                  <Text style={[styles.diagnosticValue, { color: theme.textPrimary }]}>{selectedProject || 'Not loaded'}</Text>
                 </View>
                 <View style={styles.diagnosticRow}>
                   <Text style={[styles.diagnosticLabel, { color: theme.textSecondary }]}>Model Catalog</Text>
@@ -6716,6 +6948,53 @@ gap: 12,
     textAlign: 'center',
     fontSize: 12,
     lineHeight: 18,
+  },
+  projectErrorCard: {
+    marginHorizontal: 8,
+    marginVertical: 12,
+    padding: 14,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 8,
+  },
+  projectErrorTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  projectErrorMessage: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  projectErrorActions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 4,
+  },
+  projectErrorPrimaryBtn: {
+    flex: 1,
+    height: 38,
+    borderRadius: 9,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+  },
+  projectErrorPrimaryText: {
+    color: '#ffffff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  projectErrorSecondaryBtn: {
+    flex: 1,
+    height: 38,
+    borderRadius: 9,
+    borderWidth: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+  },
+  projectErrorSecondaryText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   projectItemDisabled: {
     opacity: 0.5,

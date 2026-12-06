@@ -230,13 +230,26 @@ ANTIGRAVITY_CLI_DIR = os.path.join(GEMINI_DATA_DIR, "antigravity-cli")
 KOOKAI_CLI_DIR = os.path.join(GEMINI_DATA_DIR, "kookai-cli")
 LEGACY_ANTIGRAVITY_DATA_DIR = os.path.join(GEMINI_DATA_DIR, "antigravity")
 LEGACY_ANTIGRAVITY_CLI_DIR = os.path.join(GEMINI_DATA_DIR, "antigravity-cli")
-ALL_ANTIGRAVITY_CLI_DIRS = [
+def _dedupe_cli_dirs(dirs: List[str]) -> List[str]:
+    seen = set()
+    unique = []
+    for directory in dirs:
+        if not directory:
+            continue
+        norm = os.path.normcase(os.path.abspath(directory))
+        if norm not in seen:
+            seen.add(norm)
+            unique.append(directory)
+    return unique
+
+
+ALL_ANTIGRAVITY_CLI_DIRS = _dedupe_cli_dirs([
     ANTIGRAVITY_CLI_DIR,
     LEGACY_ANTIGRAVITY_CLI_DIR,
     KOOKAI_CLI_DIR,
     ANTIGRAVITY_DATA_DIR,
     LEGACY_ANTIGRAVITY_DATA_DIR,
-]
+])
 DESKTOP_DIR = os.path.join(HOME_DIR, "Desktop")
 if os.name == "nt":
     try:
@@ -697,7 +710,7 @@ class CreateProjectRequest(BaseModel):
 
 
 MODEL_CATALOG_REFRESH_SECONDS = 60
-MODEL_CATALOG_WAIT_SECONDS = 8
+MODEL_CATALOG_WAIT_SECONDS = 3
 _model_catalog_sync_task: Optional[asyncio.Task] = None
 _model_catalog_sync_path: Optional[str] = None
 _last_models_sync_check_time: float = 0.0
@@ -777,6 +790,12 @@ async def startup_event():
         sum(1 for model in catalog["models"] if model["enabled"]),
     )
     asyncio.create_task(periodic_model_catalog_sync_loop())
+    async def _warm_real_conversation_cache():
+        try:
+            await asyncio.to_thread(get_real_conversations)
+        except Exception as exc:
+            logging.debug("Initial conversation summary cache warmup failed: %s", exc)
+    asyncio.create_task(_warm_real_conversation_cache())
     requirements_path = os.path.join(APP_DIR, "requirements.txt")
     cli_statuses = await asyncio.to_thread(
         auto_install_missing,
@@ -1183,7 +1202,12 @@ async def connect_harness_profile_endpoint(profile_id: str, req_raw: Request):
 
 
 @app.get("/api/models")
-async def get_models(request: Request, include_disabled: bool = False, include_local: bool = False):
+async def get_models(
+    request: Request,
+    include_disabled: bool = False,
+    include_local: bool = False,
+    wait_for_sync: bool = True,
+):
     verify_authorization(request)
     if include_disabled and not can_manage_cli_connections(request):
         raise HTTPException(
@@ -1198,8 +1222,11 @@ async def get_models(request: Request, include_disabled: bool = False, include_l
     try:
         task = model_catalog_sync_task()
         if task is not None:
-            await asyncio.wait_for(asyncio.shield(task), timeout=MODEL_CATALOG_WAIT_SECONDS)
-            sync_status = "complete"
+            if wait_for_sync:
+                await asyncio.wait_for(asyncio.shield(task), timeout=MODEL_CATALOG_WAIT_SECONDS)
+                sync_status = "complete"
+            else:
+                sync_status = "pending"
     except asyncio.TimeoutError:
         sync_status = "pending"
     except Exception:
@@ -2360,22 +2387,30 @@ def get_desktop_projects():
             logging.warning(f"Configured project root does not exist: {project_root}")
             continue
         try:
-            for entry in sorted(os.listdir(project_root), key=str.casefold):
+            root_realpath = os.path.realpath(project_root)
+            entries = sorted(os.listdir(project_root), key=str.casefold)
+        except OSError as e:
+            logging.error(f"Error scanning project root {project_root}: {e}")
+            continue
+
+        for entry in entries:
+            try:
                 full_path = os.path.join(project_root, entry)
                 if (
                     os.path.isdir(full_path)
                     and not entry.startswith(".")
                     and entry not in IGNORED_SYSTEM_DIRS
                     and os.path.commonpath(
-                        [os.path.realpath(full_path), os.path.realpath(project_root)]
+                        [os.path.realpath(full_path), root_realpath]
                     )
-                    == os.path.realpath(project_root)
+                    == root_realpath
                 ):
                     cleaned = clean_project_name(entry)
                     if cleaned not in projects:
                         projects.append(cleaned)
-        except Exception as e:
-            logging.error(f"Error scanning project root {project_root}: {e}")
+            except (OSError, ValueError) as e:
+                logging.warning(f"Skipping unreadable or unresolvable project entry {entry!r} in {project_root}: {e}")
+                continue
     return projects
 
 
@@ -2502,145 +2537,305 @@ def infer_project_from_conversation_artifacts(folder: str) -> Optional[str]:
         return None
     return max(candidates.items(), key=lambda item: item[1])[0]
 
-# Helper: Parse local conversation transcripts from brain folders
-def get_real_conversations():
-    brain_paths = [
-        os.path.join(base_dir, "brain/*") for base_dir in ALL_ANTIGRAVITY_CLI_DIRS
-    ]
-    
-    # Map conversationId -> project using history.jsonl if possible
-    cid_to_project = {}
-    hist_paths = [
-        os.path.join(base_dir, "history.jsonl") for base_dir in ALL_ANTIGRAVITY_CLI_DIRS
-    ]
-    for hist_path in hist_paths:
+_real_convo_summary_cache_lock = threading.Lock()
+_real_convo_summary_cache: dict[tuple, Optional[tuple[str, str, float]]] = {}
+
+
+def _load_history_cid_to_project() -> dict[str, str]:
+    cid_to_project: dict[str, str] = {}
+    for base_dir in _dedupe_cli_dirs(ALL_ANTIGRAVITY_CLI_DIRS):
+        hist_path = os.path.join(base_dir, "history.jsonl")
         if os.path.exists(hist_path):
-            with open(hist_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    try:
-                        data = json.loads(line.strip())
-                        cid = data.get("conversationId")
-                        workspace = data.get("workspace", "")
-                        if cid and workspace:
-                            pname = os.path.basename(workspace)
-                            cid_to_project[cid] = clean_project_name(pname)
-                    except:
-                        pass
-
-    meta_records = _load_conversation_metadata()
-    conversations = []
-    
-    for path_pattern in brain_paths:
-        for folder in glob.glob(path_pattern):
-            cid = os.path.basename(folder)
-            transcript_path = os.path.join(folder, ".system_generated/logs/transcript_full.jsonl")
-            if not os.path.exists(transcript_path):
-                transcript_path = os.path.join(folder, ".system_generated/logs/transcript.jsonl")
-            if not os.path.exists(transcript_path):
-                continue
-                
-            # Scan media folder artifacts for this conversation
-            media_files = []
-            transcript_project = None
-            for fpath in glob.glob(os.path.join(folder, "media__*")):
-                try:
-                    ts_part = os.path.basename(fpath).split("__")[1].split(".")[0]
-                    media_files.append((fpath, float(ts_part) / 1000.0))
-                except:
-                    pass
-            media_files.sort(key=lambda x: x[1])
-
-            messages = []
             try:
-                mtime = os.path.getmtime(transcript_path)
-                prev_user_ts = 0.0
-                with open(transcript_path, "r", encoding="utf-8") as f:
+                with open(hist_path, "r", encoding="utf-8", errors="ignore") as f:
                     for line in f:
                         try:
-                            step = json.loads(line.strip())
-                            stype = step.get("type")
-                            scontent = step.get("content", "")
-                            
-                            if stype == "USER_INPUT" and scontent:
-                                created_str = step.get("created_at")
-                                try:
-                                    dt = datetime.datetime.strptime(created_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-                                    ts = dt.timestamp()
-                                except:
-                                    ts = mtime
-                                
-                                # Match media files by timestamp correlation
-                                step_media = []
-                                for mpath, mts in media_files:
-                                    if prev_user_ts < mts <= (ts + 10.0):
-                                        step_media.append(mpath)
-                                
-                                match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", scontent, re.DOTALL)
-                                prompt = match.group(1).strip() if match else scontent.strip()
-                                context_match = re.match(
-                                    r"Selected KookAI project/workspace:\s*(.*?)\n"
-                                    r"Workspace directory:\s*(.*?)\n\n"
-                                    r"User message:\n(.*)\Z",
-                                    prompt,
-                                    re.DOTALL
-                                )
-                                if context_match:
-                                    transcript_project = clean_project_name(context_match.group(1).strip())
-                                    prompt = context_match.group(3).strip()
-                                
-                                media_md = ""
-                                if step_media:
-                                    media_md = "\n".join([f"![Attached Image](file://{p})" for p in step_media]) + "\n\n"
-                                    
-                                messages.append({
-                                    "role": "user", 
-                                    "content": media_md + prompt
-                                })
-                                prev_user_ts = ts
-                            elif stype == "PLANNER_RESPONSE" and scontent:
-                                messages.append({"role": "assistant", "content": scontent.strip()})
-                        except:
+                            data = json.loads(line.strip())
+                            cid = data.get("conversationId")
+                            workspace = data.get("workspace", "")
+                            if cid and workspace:
+                                pname = os.path.basename(workspace)
+                                cid_to_project[cid] = clean_project_name(pname)
+                        except Exception:
                             pass
-                
-                if messages:
-                    # Strip markdown tags to form title if needed
-                    raw_title = messages[0]["content"]
-                    # If it starts with images, strip them for the sidebar title preview
-                    clean_title = re.sub(r"!\[.*?\]\(.*?\)", "", raw_title).strip()
-                    if not clean_title:
-                        clean_title = "Image Attachment"
-                    if len(clean_title) > 40:
-                        clean_title = clean_title[:40] + "..."
-                        
+            except Exception:
+                pass
+    return cid_to_project
+
+
+def _resolve_transcript_path(folder: str) -> Optional[str]:
+    transcript_path = os.path.join(folder, ".system_generated/logs/transcript_full.jsonl")
+    if os.path.exists(transcript_path):
+        return transcript_path
+    transcript_path = os.path.join(folder, ".system_generated/logs/transcript.jsonl")
+    if os.path.exists(transcript_path):
+        return transcript_path
+    return None
+
+
+def _extract_user_prompt_and_project(scontent: str) -> tuple[str, Optional[str]]:
+    match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", scontent, re.DOTALL)
+    prompt = match.group(1).strip() if match else scontent.strip()
+    transcript_project: Optional[str] = None
+    context_match = re.match(
+        r"Selected KookAI project/workspace:\s*(.*?)\n"
+        r"Workspace directory:\s*(.*?)\n\n"
+        r"User message:\n(.*)\Z",
+        prompt,
+        re.DOTALL,
+    )
+    if context_match:
+        transcript_project = clean_project_name(context_match.group(1).strip())
+        prompt = context_match.group(3).strip()
+    return prompt, transcript_project
+
+
+def _format_conversation_title(raw_title: str) -> str:
+    clean_title = re.sub(r"!\[.*?\]\(.*?\)", "", raw_title).strip()
+    if not clean_title:
+        clean_title = "Image Attachment"
+    if len(clean_title) > 40:
+        clean_title = clean_title[:40] + "..."
+    return clean_title
+
+
+def _parse_real_conversation_folder(
+    folder: str,
+    cid: str,
+    cid_to_project: dict[str, str],
+    meta_records: dict,
+    *,
+    include_messages: bool = False,
+    filter_non_user: bool = True,
+) -> Optional[dict]:
+    transcript_path = _resolve_transcript_path(folder)
+    if not transcript_path:
+        return None
+
+    if not include_messages:
+        try:
+            st = os.stat(transcript_path)
+        except OSError:
+            return None
+        history_project = cid_to_project.get(cid)
+        cache_key = (transcript_path, st.st_mtime_ns, st.st_size, history_project)
+        with _real_convo_summary_cache_lock:
+            cached_hit = cache_key in _real_convo_summary_cache
+            cached_summary = _real_convo_summary_cache.get(cache_key)
+
+        if not cached_hit:
+            first_msg_content: Optional[str] = None
+            transcript_project: Optional[str] = None
+            try:
+                with open(transcript_path, "rb") as f:
+                    for raw_line in f:
+                        has_user = b'"USER_INPUT"' in raw_line
+                        if not has_user and (
+                            first_msg_content is not None or b'"PLANNER_RESPONSE"' not in raw_line
+                        ):
+                            continue
+                        try:
+                            step = json.loads(raw_line)
+                        except Exception:
+                            continue
+                        stype = step.get("type")
+                        scontent = step.get("content", "")
+                        if not scontent:
+                            continue
+                        if stype == "USER_INPUT":
+                            prompt, parsed_project = _extract_user_prompt_and_project(scontent)
+                            if parsed_project and transcript_project is None:
+                                transcript_project = parsed_project
+                            if first_msg_content is None:
+                                first_msg_content = prompt
+                            if transcript_project is not None:
+                                break
+                        elif stype == "PLANNER_RESPONSE" and first_msg_content is None:
+                            first_msg_content = scontent.strip()
+
+                is_user_convo = (transcript_project is not None) or (cid in cid_to_project)
+                if not first_msg_content or (filter_non_user and not is_user_convo):
+                    cached_summary = None
+                else:
+                    clean_title = _format_conversation_title(first_msg_content)
                     project = (
                         transcript_project
                         or infer_project_from_conversation_artifacts(folder)
-                        or cid_to_project.get(cid, "agy")
+                        or history_project
+                        or "agy"
                     )
-                    
-                    # Only show user-initiated conversations in the sidebar (filter out subagent runs)
-                    is_user_convo = (transcript_project is not None) or (cid in cid_to_project)
-                    if not is_user_convo:
-                        continue
-                    
-                    meta = meta_records.get(cid, {})
-                    conversations.append({
-                        "id": cid,
-                        "title": clean_title,
-                        "project": project,
-                        "timestamp": mtime,
-                        "messages": messages,
-                        "model": meta.get("model"),
-                        "provider": meta.get("provider", "agy"),
-                        "effort": meta.get("effort"),
-                        "speed": meta.get("speed"),
-                        "thinking": meta.get("thinking"),
-                    })
+                    cached_summary = (clean_title, project, st.st_mtime)
             except Exception as e:
                 logging.error(f"Error parsing conversation {cid}: {e}")
-                
+                return None
+
+            with _real_convo_summary_cache_lock:
+                _real_convo_summary_cache[cache_key] = cached_summary
+
+        if cached_summary is None:
+            return None
+
+        clean_title, project, mtime = cached_summary
+        meta = meta_records.get(cid, {})
+        return {
+            "id": cid,
+            "title": clean_title,
+            "project": project,
+            "timestamp": mtime,
+            "model": meta.get("model"),
+            "provider": meta.get("provider", "agy"),
+            "effort": meta.get("effort"),
+            "speed": meta.get("speed"),
+            "thinking": meta.get("thinking"),
+        }
+
+    # Full transcript mode (with messages + media correlation)
+    media_files = []
+    transcript_project = None
+    for fpath in glob.glob(os.path.join(folder, "media__*")):
+        try:
+            ts_part = os.path.basename(fpath).split("__")[1].split(".")[0]
+            media_files.append((fpath, float(ts_part) / 1000.0))
+        except Exception:
+            pass
+    media_files.sort(key=lambda x: x[1])
+
+    messages = []
+    try:
+        mtime = os.path.getmtime(transcript_path)
+        prev_user_ts = 0.0
+        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                try:
+                    step = json.loads(line.strip())
+                    stype = step.get("type")
+                    scontent = step.get("content", "")
+
+                    if stype == "USER_INPUT" and scontent:
+                        created_str = step.get("created_at")
+                        try:
+                            dt = datetime.datetime.strptime(
+                                created_str, "%Y-%m-%dT%H:%M:%SZ"
+                            ).replace(tzinfo=datetime.timezone.utc)
+                            ts = dt.timestamp()
+                        except Exception:
+                            ts = mtime
+
+                        step_media = [
+                            mpath for mpath, mts in media_files if prev_user_ts < mts <= (ts + 10.0)
+                        ]
+                        prompt, parsed_project = _extract_user_prompt_and_project(scontent)
+                        if parsed_project:
+                            transcript_project = parsed_project
+
+                        media_md = ""
+                        if step_media:
+                            media_md = (
+                                "\n".join([f"![Attached Image](file://{p})" for p in step_media])
+                                + "\n\n"
+                            )
+
+                        messages.append({
+                            "role": "user",
+                            "content": media_md + prompt,
+                        })
+                        prev_user_ts = ts
+                    elif stype == "PLANNER_RESPONSE" and scontent:
+                        messages.append({"role": "assistant", "content": scontent.strip()})
+                except Exception:
+                    pass
+
+        if not messages:
+            return None
+
+        is_user_convo = (transcript_project is not None) or (cid in cid_to_project)
+        if filter_non_user and not is_user_convo:
+            return None
+
+        clean_title = _format_conversation_title(messages[0]["content"])
+        project = (
+            transcript_project
+            or infer_project_from_conversation_artifacts(folder)
+            or cid_to_project.get(cid, "agy")
+        )
+        meta = meta_records.get(cid, {})
+        return {
+            "id": cid,
+            "title": clean_title,
+            "project": project,
+            "timestamp": mtime,
+            "messages": messages,
+            "model": meta.get("model"),
+            "provider": meta.get("provider", "agy"),
+            "effort": meta.get("effort"),
+            "speed": meta.get("speed"),
+            "thinking": meta.get("thinking"),
+        }
+    except Exception as e:
+        logging.error(f"Error parsing conversation {cid}: {e}")
+        return None
+
+
+# Helper: Parse local conversation transcripts from brain folders
+def get_real_conversations(include_messages: bool = False):
+    cid_to_project = _load_history_cid_to_project()
+    meta_records = _load_conversation_metadata()
+    conversations = []
+    seen_cids = set()
+
+    for base_dir in _dedupe_cli_dirs(ALL_ANTIGRAVITY_CLI_DIRS):
+        brain_dir = os.path.join(base_dir, "brain")
+        if not os.path.isdir(brain_dir):
+            continue
+        try:
+            entries = list(os.scandir(brain_dir))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
+                continue
+            cid = entry.name
+            if cid in seen_cids:
+                continue
+            convo = _parse_real_conversation_folder(
+                entry.path,
+                cid,
+                cid_to_project,
+                meta_records,
+                include_messages=include_messages,
+                filter_non_user=True,
+            )
+            if convo is not None:
+                seen_cids.add(cid)
+                conversations.append(convo)
+
     conversations.sort(key=lambda x: x["timestamp"], reverse=True)
     return conversations
+
+
+def get_real_conversation_by_id(cid: str) -> Optional[dict]:
+    if not cid or os.path.basename(cid) != cid or ".." in cid or "/" in cid or "\\" in cid:
+        return None
+    cid_to_project = _load_history_cid_to_project()
+    meta_records = _load_conversation_metadata()
+    for base_dir in _dedupe_cli_dirs(ALL_ANTIGRAVITY_CLI_DIRS):
+        folder = os.path.join(base_dir, "brain", cid)
+        if not os.path.isdir(folder):
+            continue
+        convo = _parse_real_conversation_folder(
+            folder,
+            cid,
+            cid_to_project,
+            meta_records,
+            include_messages=True,
+            filter_non_user=False,
+        )
+        if convo is not None:
+            return convo
+    return None
 
 # Map model string to agy supported string
 def map_model_name(model_ui_name: str) -> str:
@@ -4602,6 +4797,7 @@ def run_dsh_local_cli(
     target: str = "Sandbox",
     workspace: str = "agy",
     thinking: bool = False,
+    image_paths: Optional[List[str]] = None,
     progress_callback=None,
     cancel_event=None,
 ):
@@ -4654,11 +4850,17 @@ def run_dsh_local_cli(
             vision=vision_control,
             env=env,
         ) as patch_path:
+            media_dirs = [
+                os.path.dirname(os.path.abspath(p))
+                for p in (image_paths or ())
+                if p and os.path.exists(p)
+            ]
             cmd = build_dsh_command(
                 dsh_path,
                 patch_path,
                 target=target,
                 conversation_id=run_conversation_id,
+                add_dirs=media_dirs or None,
             )
             result = run_agent_command(
                 cmd,
@@ -4831,6 +5033,7 @@ def run_local_llm(message, model_name, conversation_id, workspace,
             target=target,
             workspace=workspace,
             thinking=thinking,
+            image_paths=image_paths,
             progress_callback=progress_callback,
             cancel_event=cancel_event,
         )
@@ -5266,9 +5469,14 @@ def _get_active_task_conversations() -> List[dict]:
     return active_convos
 
 
-@app.get("/api/conversations")
-async def get_conversations(request: Request, project: Optional[str] = None):
-    verify_authorization(request)
+def _strip_conversation_messages(conversations: List[dict]) -> List[dict]:
+    return [
+        {k: v for k, v in convo.items() if k != "messages"}
+        for convo in conversations
+    ]
+
+
+def _collect_conversations_summary(project: Optional[str] = None) -> List[dict]:
     canonical_convos = get_canonical_conversations()
     real_convos = get_real_conversations()
     for convo in real_convos:
@@ -5297,54 +5505,30 @@ async def get_conversations(request: Request, project: Optional[str] = None):
     for c in SEED_CONVERSATIONS:
         if c["id"] not in seen_ids:
             merged.append({**c, "provider": "agy"})
-            
-    # Filter by project if supplied
+
     if project:
         merged = [c for c in merged if c["project"] == project]
-        
-    # Sort all by last modified time to match /api/chat-history
-    merged.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
+
+    stripped = _strip_conversation_messages(merged)
+    stripped.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
+    return stripped
+
+
+@app.get("/api/conversations")
+async def get_conversations(request: Request, project: Optional[str] = None):
+    verify_authorization(request)
+    merged = await asyncio.to_thread(_collect_conversations_summary, project)
     return JSONResponse(content={"conversations": merged})
+
 
 @app.get("/api/chat-history")
 async def get_chat_history(request: Request):
     verify_authorization(request)
-    canonical_convos = get_canonical_conversations()
-    real_convos = get_real_conversations()
-    for convo in real_convos:
-        convo.setdefault("provider", "agy")
-    codex_convos = get_codex_conversations()
-    claude_convos = get_claude_conversations()
-    kimi_convos = get_kimi_conversations()
-    grok_convos = get_grok_conversations()
-    muse_convos = get_muse_conversations()
-    deepseek_convos = get_deepseek_conversations()
-    zai_convos = get_zai_conversations()
-    active_convos = _get_active_task_conversations()
-    merged = merge_conversation_sources(
-        canonical_convos,
-        real_convos,
-        codex_convos,
-        claude_convos,
-        kimi_convos,
-        grok_convos,
-        muse_convos,
-        deepseek_convos,
-        zai_convos,
-        active_convos,
-    )
-    seen_ids = {c["id"] for c in merged}
-    for c in SEED_CONVERSATIONS:
-        if c["id"] not in seen_ids:
-            merged.append({**c, "provider": "agy"})
-            
-    # Sort all by last modified time
-    merged.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
+    merged = await asyncio.to_thread(_collect_conversations_summary, None)
     return JSONResponse(content={"conversations": merged})
 
-@app.get("/api/conversation/{cid}")
-async def get_conversation_details(cid: str, request: Request):
-    verify_authorization(request)
+
+def _load_conversation_details_sync(cid: str, token: Optional[str]) -> dict:
     lookup_cid = cid
     if lookup_cid not in in_memory_chats and not get_canonical_conversation(lookup_cid):
         mapped_cid = _resolve_mapped_conversation_id(lookup_cid)
@@ -5480,19 +5664,17 @@ async def get_conversation_details(cid: str, request: Request):
                 project = c.get("project")
                 break
         else:
-            # Parse actual transcript from folder
-            real_convos = get_real_conversations()
-            for c in real_convos:
-                if c["id"] == lookup_cid:
-                    in_memory_chats[lookup_cid] = c["messages"]
-                    messages = c["messages"]
-                    project = c.get("project")
-                    model = c.get("model")
-                    provider = c.get("provider", "agy")
-                    effort = c.get("effort")
-                    speed = c.get("speed")
-                    thinking = c.get("thinking")
-                    break
+            # Parse only the requested brain folder directly (O(1) instead of scanning all folders)
+            real_convo = get_real_conversation_by_id(lookup_cid)
+            if real_convo:
+                in_memory_chats[lookup_cid] = real_convo["messages"]
+                messages = real_convo["messages"]
+                project = real_convo.get("project")
+                model = real_convo.get("model")
+                provider = real_convo.get("provider", "agy")
+                effort = real_convo.get("effort")
+                speed = real_convo.get("speed")
+                thinking = real_convo.get("thinking")
 
     meta_all = _load_conversation_metadata()
     meta = meta_all.get(lookup_cid) or meta_all.get(cid) or {}
@@ -5509,17 +5691,11 @@ async def get_conversation_details(cid: str, request: Request):
             thinking = meta.get("thinking")
 
     if not project:
-        for c in get_real_conversations():
-            if c["id"] in {cid, lookup_cid}:
-                project = c.get("project")
-                break
-
-    auth_header = request.headers.get("Authorization")
-    token = None
-    if auth_header and auth_header.startswith("Bearer "):
-        token = auth_header.split(" ")[1]
-    else:
-        token = request.query_params.get("token")
+        real_convo = get_real_conversation_by_id(lookup_cid)
+        if real_convo and real_convo.get("project"):
+            project = real_convo.get("project")
+        else:
+            project = get_conversation_project(lookup_cid)
 
     processed_messages = []
     for m in messages:
@@ -5571,7 +5747,7 @@ async def get_conversation_details(cid: str, request: Request):
             if not already_present:
                 processed_messages.append({"role": "user", "content": inflight_msg})
 
-    return JSONResponse(content={
+    return {
         "messages": processed_messages,
         "project": project,
         "provider": provider,
@@ -5579,7 +5755,21 @@ async def get_conversation_details(cid: str, request: Request):
         "effort": effort,
         "speed": speed,
         "thinking": thinking,
-    })
+    }
+
+
+@app.get("/api/conversation/{cid}")
+async def get_conversation_details(cid: str, request: Request):
+    verify_authorization(request)
+    auth_header = request.headers.get("Authorization")
+    token = None
+    if auth_header and auth_header.startswith("Bearer "):
+        token = auth_header.split(" ")[1]
+    else:
+        token = request.query_params.get("token")
+
+    payload = await asyncio.to_thread(_load_conversation_details_sync, cid, token)
+    return JSONResponse(content=payload)
 
 def build_chat_response(request: ChatRequest, progress_callback=None, cancel_event=None, task_id=None):
     if cancel_event is None and task_id:

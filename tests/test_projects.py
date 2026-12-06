@@ -121,6 +121,25 @@ class ProjectDiscoveryTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             main.create_project_directory(name)
 
+    def test_skips_entry_when_commonpath_raises_value_error(self):
+        with tempfile.TemporaryDirectory() as projects_root:
+            os.mkdir(os.path.join(projects_root, "alpha"))
+            os.mkdir(os.path.join(projects_root, "bad-junction"))
+            os.mkdir(os.path.join(projects_root, "zeta"))
+
+            original_commonpath = os.path.commonpath
+
+            def fake_commonpath(paths):
+                if any("bad-junction" in p for p in paths):
+                    raise ValueError("Paths don't have the same drive")
+                return original_commonpath(paths)
+
+            with (
+                mock.patch.object(main, "PROJECTS_ROOTS", (projects_root,)),
+                mock.patch.object(main.os.path, "commonpath", side_effect=fake_commonpath),
+            ):
+                self.assertEqual(main.get_desktop_projects(), ["alpha", "zeta"])
+
 
 if __name__ == "__main__":
     unittest.main()
