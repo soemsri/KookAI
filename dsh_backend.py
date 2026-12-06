@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import urllib.parse
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -147,6 +148,7 @@ def build_dsh_command(
     patch_path: str,
     target: str = "Sandbox",
     conversation_id: Optional[str] = None,
+    add_dirs: Optional[list[str]] = None,
 ) -> list[str]:
     """Build a headless DeepSeek Harness command that reads the task from stdin."""
     command = [
@@ -164,10 +166,45 @@ def build_dsh_command(
     session_id = dsh_session_id(conversation_id)
     if session_id:
         command.extend(["--session-id", session_id])
+    seen_dirs: set[str] = set()
+    for raw_dir in add_dirs or ():
+        clean_dir = str(raw_dir or "").strip()
+        if not clean_dir:
+            continue
+        norm_dir = os.path.abspath(clean_dir)
+        if norm_dir in seen_dirs:
+            continue
+        seen_dirs.add(norm_dir)
+        command.extend(["--add-dir", norm_dir])
     command.append("-")
     if os.name == "nt" and os.path.splitext(dsh_path)[1].lower() in {".cmd", ".bat"}:
         command = ["cmd.exe", "/d", "/s", "/c", *command]
     return command
+
+
+def _merge_no_proxy(existing: str, hosts: list[str]) -> str:
+    entries = [item.strip() for item in (existing or "").split(",") if item.strip()]
+    seen = {item.lower() for item in entries}
+    for host in hosts:
+        clean = (host or "").strip()
+        if clean and clean.lower() not in seen:
+            entries.append(clean)
+            seen.add(clean.lower())
+    return ",".join(entries)
+
+
+def _resolve_undici_preload_uri(env: dict[str, str]) -> Optional[str]:
+    configured = str(env.get("KOOKAI_DSH_UNDICI_PRELOAD", "") or "").strip()
+    if configured.lower() in {"0", "false", "off", "none"}:
+        return None
+    candidate = (
+        Path(configured).expanduser()
+        if configured
+        else Path.home() / ".dsh" / "undici-long-context.mjs"
+    )
+    if candidate.is_file():
+        return candidate.resolve().as_uri()
+    return None
 
 
 def build_dsh_environment(
@@ -175,11 +212,33 @@ def build_dsh_environment(
     raw_model_id: str,
     api_key: str = "",
 ) -> dict[str, str]:
-    """Build subprocess environment with an isolated local API key variable."""
-    del base_url, raw_model_id
+    """Build subprocess environment with isolated local key, proxy bypass, and undici preload."""
+    del raw_model_id
     env = os.environ.copy()
     env[DSH_LOCAL_API_KEY_ENV] = (api_key or "").strip() or "local"
     env["NO_BROWSER"] = "1"
+
+    bypass_hosts = ["127.0.0.1", "localhost"]
+    parsed_host = urllib.parse.urlsplit(base_url or "").hostname
+    if parsed_host:
+        bypass_hosts.append(parsed_host)
+    merged_no_proxy = _merge_no_proxy(
+        env.get("NO_PROXY") or env.get("no_proxy") or "",
+        bypass_hosts,
+    )
+    env["NO_PROXY"] = merged_no_proxy
+    env["no_proxy"] = merged_no_proxy
+
+    preload_uri = _resolve_undici_preload_uri(env)
+    if preload_uri:
+        existing_node_opts = str(env.get("NODE_OPTIONS", "") or "").strip()
+        if "undici-long-context.mjs" not in existing_node_opts:
+            import_flag = f"--import {preload_uri}"
+            env["NODE_OPTIONS"] = (
+                f"{existing_node_opts} {import_flag}".strip()
+                if existing_node_opts
+                else import_flag
+            )
     return env
 
 
@@ -194,6 +253,23 @@ def _positive_int_env(env: dict[str, str], name: str, default: int) -> int:
     return parsed if parsed > 0 else default
 
 
+def _optional_int_env(env: dict[str, str], name: str, *, allow_zero: bool = False) -> Optional[int]:
+    raw = str(env.get(name, "") or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return None
+    if allow_zero:
+        return parsed if parsed >= 0 else None
+    return parsed if parsed > 0 else None
+
+
+def _is_deepseek_v4_model(raw_model_id: str) -> bool:
+    return "deepseek-v4" in (raw_model_id or "").lower()
+
+
 def build_dsh_patch_document(
     base_url: str,
     raw_model_id: str,
@@ -206,16 +282,44 @@ def build_dsh_patch_document(
     from local_backend import model_id_suggests_vision, resolve_local_vision_override
 
     source_env = env if env is not None else os.environ
+    is_ds_v4 = _is_deepseek_v4_model(raw_model_id)
+
     context_window = _positive_int_env(
-        source_env, "KOOKAI_DSH_CONTEXT_WINDOW", DEFAULT_DSH_CONTEXT_WINDOW
+        source_env,
+        "KOOKAI_DSH_CONTEXT_WINDOW",
+        1048576 if is_ds_v4 else DEFAULT_DSH_CONTEXT_WINDOW,
     )
+    default_max_tokens = _optional_int_env(source_env, "KOOKAI_DSH_DEFAULT_MAX_TOKENS")
+    if default_max_tokens is None and is_ds_v4 and not str(source_env.get("KOOKAI_DSH_MAX_TOKENS", "") or "").strip():
+        default_max_tokens = 131072
     max_tokens = _positive_int_env(
         source_env, "KOOKAI_DSH_MAX_TOKENS", DEFAULT_DSH_MAX_TOKENS
     )
+    timeout_ms = _optional_int_env(source_env, "KOOKAI_DSH_TIMEOUT_MS")
+    if timeout_ms is None and is_ds_v4:
+        timeout_ms = 2400000
     stream_idle_timeout_ms = _positive_int_env(
         source_env,
         "KOOKAI_DSH_STREAM_IDLE_TIMEOUT_MS",
         DEFAULT_DSH_STREAM_IDLE_TIMEOUT_MS,
+    )
+    cache_retention = str(source_env.get("KOOKAI_DSH_CACHE_RETENTION", "") or "").strip()
+    if not cache_retention and is_ds_v4:
+        cache_retention = "long"
+    max_request_image_bytes = _optional_int_env(source_env, "KOOKAI_DSH_MAX_REQUEST_IMAGE_BYTES")
+    if max_request_image_bytes is None and is_ds_v4:
+        max_request_image_bytes = 41943040
+    max_request_images = _optional_int_env(source_env, "KOOKAI_DSH_MAX_REQUEST_IMAGES")
+    if max_request_images is None and is_ds_v4:
+        max_request_images = 100
+    retry_max_retries = _optional_int_env(
+        source_env, "KOOKAI_DSH_RETRY_MAX_RETRIES", allow_zero=True
+    )
+    if retry_max_retries is None and is_ds_v4:
+        retry_max_retries = 2
+    thinking_format = (
+        str(source_env.get("KOOKAI_DSH_THINKING_FORMAT", "") or "").strip().lower()
+        or ("chat-template" if is_ds_v4 else "openai")
     )
     raw_effort = str(source_env.get("KOOKAI_DSH_REASONING_EFFORT", "") or "").strip().lower()
     effort = (
@@ -231,29 +335,81 @@ def build_dsh_patch_document(
         else (bool(vision) if vision is not None else model_id_suggests_vision(raw_model_id))
     )
 
-    compat: dict[str, Any] = {"supportsStore": False}
     model_entry: dict[str, Any] = {
         "id": raw_model_id,
         "name": f"{raw_model_id} (Local)",
         "contextWindow": context_window,
-        "maxTokens": max_tokens,
         "input": ["text", "image"] if supports_image else ["text"],
     }
+    if default_max_tokens is None:
+        model_entry["maxTokens"] = max_tokens
+
     default_model: dict[str, Any] = {
         "provider": DSH_LOCAL_PROVIDER_ID,
         "model": raw_model_id,
     }
 
-    if thinking is not None:
-        compat["supportsReasoningEffort"] = True
-        compat["thinkingFormat"] = "openai"
+    if thinking_format == "chat-template":
+        compat: dict[str, Any] = {
+            "supportsDeveloperRole": False,
+            "maxTokensField": "max_tokens",
+            "requiresReasoningContentOnAssistantMessages": True,
+            "thinkingFormat": "chat-template",
+            "chatTemplateKwargs": {
+                "thinking": {"$var": "thinking.enabled"},
+                "reasoning_effort": {
+                    "$var": "thinking.effort",
+                    "omitWhenOff": True,
+                },
+            },
+        }
         model_entry["reasoningEfforts"] = {
-            "off": "none",
+            "off": None,
             "low": "low",
             "medium": "medium",
             "high": "high",
         }
-        default_model["reasoningEffort"] = effort if thinking else "off"
+        default_model["reasoningEffort"] = (
+            (effort if thinking else "off") if thinking is not None else effort
+        )
+    else:
+        compat = {"supportsStore": False}
+        if thinking is not None:
+            compat["supportsReasoningEffort"] = True
+            compat["thinkingFormat"] = thinking_format
+            model_entry["reasoningEfforts"] = {
+                "off": "none",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+            }
+            default_model["reasoningEffort"] = effort if thinking else "off"
+
+    provider_config: dict[str, Any] = {
+        "displayName": "KookAI Local",
+        "api": "openai-completions",
+        "baseURL": base_url,
+        "apiKeyEnv": DSH_LOCAL_API_KEY_ENV,
+        "streamIdleTimeoutMs": stream_idle_timeout_ms,
+        "compat": compat,
+        "models": [model_entry],
+    }
+    if default_max_tokens is not None:
+        provider_config["defaultContextWindow"] = context_window
+        provider_config["defaultMaxTokens"] = default_max_tokens
+    if cache_retention:
+        provider_config["cacheRetention"] = cache_retention
+    if timeout_ms is not None:
+        provider_config["timeoutMs"] = timeout_ms
+    if max_request_image_bytes is not None:
+        provider_config["maxRequestImageBytes"] = max_request_image_bytes
+    if max_request_images is not None:
+        provider_config["maxRequestImages"] = max_request_images
+    if retry_max_retries is not None:
+        provider_config["retryPolicy"] = {
+            "mode": "normal",
+            "maxRetries": retry_max_retries,
+        }
 
     return [
         {"id": "session-title-llm", "disabled": True},
@@ -261,15 +417,7 @@ def build_dsh_patch_document(
             "id": "llm-pi-ai",
             "config": {
                 "providers": {
-                    DSH_LOCAL_PROVIDER_ID: {
-                        "displayName": "KookAI Local",
-                        "api": "openai-completions",
-                        "baseURL": base_url,
-                        "apiKeyEnv": DSH_LOCAL_API_KEY_ENV,
-                        "streamIdleTimeoutMs": stream_idle_timeout_ms,
-                        "compat": compat,
-                        "models": [model_entry],
-                    }
+                    DSH_LOCAL_PROVIDER_ID: provider_config,
                 }
             },
         },

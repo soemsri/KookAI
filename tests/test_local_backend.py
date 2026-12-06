@@ -73,6 +73,17 @@ class LocalBackendTests(unittest.TestCase):
              patch.object(lb, '_request', return_value=iter([{'data': [{'id': 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp', 'owned_by': 'vllm'}]}])):
             forced_off = lb.discover_local_models(True)
         self.assertFalse(forced_off[0]['capabilities']['vision'])
+        self.assertTrue(forced_off[0]['capabilities']['thinking'])
+
+        with patch.dict(os.environ, {'KOOKAI_LOCAL_THINKING': '0'}), \
+             patch.object(lb, '_request', return_value=iter([{'data': [{'id': 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp', 'owned_by': 'vllm'}]}])):
+            thinking_off = lb.discover_local_models(True)
+        self.assertFalse(thinking_off[0]['capabilities']['thinking'])
+
+        with patch.dict(os.environ, {'KOOKAI_LOCAL_THINKING': '1'}), \
+             patch.object(lb, '_request', return_value=iter([{'data': [{'id': 'generic-model', 'owned_by': 'vllm'}]}])):
+            thinking_on = lb.discover_local_models(True)
+        self.assertTrue(thinking_on[0]['capabilities']['thinking'])
 
     def test_unreachable_server_has_no_models(self):
         with patch.object(lb, '_request', side_effect=OSError('offline')):

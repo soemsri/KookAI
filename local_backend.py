@@ -115,10 +115,29 @@ def resolve_local_vision_override(env: Optional[dict[str, str]] = None) -> Optio
     return None
 
 
+def resolve_local_thinking_override(env: Optional[dict[str, str]] = None) -> Optional[bool]:
+    source_env = env if env is not None else os.environ
+    raw = str(source_env.get("KOOKAI_LOCAL_THINKING", "") or "").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
 def model_id_suggests_vision(raw_id: str) -> bool:
     return bool(
         re.search(
             r"(?:^|[-_/:\.])(vision|vl|vlm|llava|pixtral|internvl|minicpm-v)(?:$|[-_/:\.\d])",
+            (raw_id or "").lower(),
+        )
+    )
+
+
+def model_id_suggests_thinking(raw_id: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:^|[-_/:\.])(deepseek-v4|deepseek-r1|deepseek-reasoner|qwq)(?:$|[-_/:\.\d])",
             (raw_id or "").lower(),
         )
     )
@@ -135,6 +154,17 @@ def _detect_local_vision(raw_id: str, entry_caps, ollama_caps_set: set[str]) -> 
     if "vision" in normalized_ollama_caps:
         return True
     return model_id_suggests_vision(raw_id)
+
+
+def _detect_local_thinking(raw_id: str, entry: dict, entry_caps, ollama_caps_set: set[str]) -> bool:
+    override = resolve_local_thinking_override()
+    if override is not None:
+        return override
+    if entry.get("owned_by") == "exo" and "thinking_toggle" in (entry_caps or []):
+        return True
+    if "thinking" in (ollama_caps_set or set()):
+        return True
+    return model_id_suggests_thinking(raw_id)
 
 
 def _local_model_description():
@@ -230,10 +260,7 @@ def discover_local_models(force=False):
                     "provider": "local", "cli_model": "local/" + raw_id,
                     "badge": "Local", "usage_bucket": "local", "enabled": True,
                     "capabilities": {"effort": [], "speed": [],
-                                     "thinking": (
-                                         (entry.get("owned_by") == "exo" and "thinking_toggle" in caps)
-                                         or ("thinking" in ollama_caps.get(raw_id, set()))
-                                     ),
+                                     "thinking": _detect_local_thinking(raw_id, entry, caps, ollama_caps.get(raw_id, set())),
                                      "thinking_required": False,
                                      "vision": _detect_local_vision(raw_id, caps, ollama_caps.get(raw_id, set()))},
                 })

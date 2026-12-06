@@ -180,6 +180,86 @@ class DshBackendUnitTests(unittest.TestCase):
         self.assertEqual(model_input("plain-model:latest", vision=False, env={"KOOKAI_LOCAL_VISION": "1"}), ["text", "image"])
         self.assertEqual(model_input("deepseek-ai/DeepSeek-V4-Flash-Vision-Exp", vision=True, env={"KOOKAI_LOCAL_VISION": "0"}), ["text"])
 
+    def test_dsh_patch_document_deepseek_v4_long_context_chat_template(self):
+        rows = dsh_backend.build_dsh_patch_document(
+            "http://192.168.1.200:8000/v1",
+            "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
+            thinking=True,
+            vision=True,
+            env={},
+        )
+        by_id = {row["id"]: row for row in rows}
+        provider = by_id["llm-pi-ai"]["config"]["providers"][dsh_backend.DSH_LOCAL_PROVIDER_ID]
+        self.assertEqual(provider["defaultContextWindow"], 1048576)
+        self.assertEqual(provider["defaultMaxTokens"], 131072)
+        self.assertEqual(provider["cacheRetention"], "long")
+        self.assertEqual(provider["timeoutMs"], 2400000)
+        self.assertEqual(provider["streamIdleTimeoutMs"], 1800000)
+        self.assertEqual(provider["maxRequestImageBytes"], 41943040)
+        self.assertEqual(provider["maxRequestImages"], 100)
+        self.assertEqual(provider["retryPolicy"], {"mode": "normal", "maxRetries": 2})
+        self.assertEqual(
+            provider["compat"],
+            {
+                "supportsDeveloperRole": False,
+                "maxTokensField": "max_tokens",
+                "requiresReasoningContentOnAssistantMessages": True,
+                "thinkingFormat": "chat-template",
+                "chatTemplateKwargs": {
+                    "thinking": {"$var": "thinking.enabled"},
+                    "reasoning_effort": {"$var": "thinking.effort", "omitWhenOff": True},
+                },
+            },
+        )
+        model_entry = provider["models"][0]
+        self.assertEqual(model_entry["contextWindow"], 1048576)
+        self.assertNotIn("maxTokens", model_entry)
+        self.assertEqual(model_entry["input"], ["text", "image"])
+        self.assertEqual(
+            model_entry["reasoningEfforts"],
+            {"off": None, "low": "low", "medium": "medium", "high": "high"},
+        )
+        self.assertEqual(by_id["agent-default-model"]["config"]["reasoningEffort"], "low")
+
+        rows_off = dsh_backend.build_dsh_patch_document(
+            "http://192.168.1.200:8000/v1",
+            "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
+            thinking=False,
+            env={},
+        )
+        self.assertEqual(rows_off[2]["config"]["reasoningEffort"], "off")
+
+    def test_build_dsh_environment_adds_no_proxy_and_preload_and_command_add_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            preload = os.path.join(tmp, "undici-long-context.mjs")
+            with open(preload, "w", encoding="utf-8") as fh:
+                fh.write("// preload\n")
+            with mock.patch.dict(
+                os.environ,
+                {"NO_PROXY": "corp.local", "NODE_OPTIONS": "", "KOOKAI_DSH_UNDICI_PRELOAD": preload},
+                clear=False,
+            ):
+                env = dsh_backend.build_dsh_environment(
+                    "http://192.168.1.200:8000/v1",
+                    "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
+                    api_key="123",
+                )
+            self.assertIn("192.168.1.200", env["NO_PROXY"].split(","))
+            self.assertIn("127.0.0.1", env["NO_PROXY"].split(","))
+            self.assertIn("corp.local", env["NO_PROXY"].split(","))
+            self.assertIn("--import ", env["NODE_OPTIONS"])
+            self.assertIn("undici-long-context.mjs", env["NODE_OPTIONS"])
+
+            cmd = dsh_backend.build_dsh_command(
+                "/Users/kai/.local/bin/dsh",
+                "/tmp/patch.yml",
+                target="Sandbox",
+                add_dirs=[tmp, tmp],
+            )
+            self.assertEqual(cmd.count("--add-dir"), 1)
+            self.assertEqual(cmd[cmd.index("--add-dir") + 1], os.path.abspath(tmp))
+            self.assertEqual(cmd[-1], "-")
+
     def test_parse_dsh_stream_json_events_fallbacks_and_error_dedupe(self):
         output = "\n".join([
             "not json line",
