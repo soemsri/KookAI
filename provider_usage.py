@@ -919,6 +919,55 @@ def parse_antigravity_quota_summary(quota_summary: Any) -> dict[str, dict[str, O
     return buckets
 
 
+def parse_antigravity_user_quota(user_quota: Any) -> dict[str, dict[str, Optional[dict[str, Any]]]]:
+    """5-hour rolling buckets per group from ``retrieveUserQuota``.
+
+    Google Cloud Code's ``retrieveUserQuotaSummary`` currently omits the Gemini
+    group on some Google AI Ultra accounts while ``retrieveUserQuota`` returns
+    the live model quota buckets (``remainingFraction``, ``resetTime``). Keep
+    only the most-constrained valid bucket per provider group under ``hourly``
+    and leave ``weekly`` unset so weekly limits are never synthesized.
+    """
+    buckets: dict[str, dict[str, Optional[dict[str, Any]]]] = {
+        "gemini": {"weekly": None, "hourly": None},
+        "claude": {"weekly": None, "hourly": None},
+    }
+    raw_buckets = user_quota.get("buckets") if isinstance(user_quota, dict) else None
+    if not isinstance(raw_buckets, list):
+        return buckets
+
+    min_remaining: dict[str, float] = {}
+    for bucket in raw_buckets:
+        if not isinstance(bucket, dict):
+            continue
+        model_id = str(bucket.get("modelId") or "").strip().lower()
+        if "gemini" in model_id:
+            target = "gemini"
+        elif "claude" in model_id or "gpt" in model_id:
+            target = "claude"
+        else:
+            continue
+        raw_fraction = bucket.get("remainingFraction")
+        if isinstance(raw_fraction, bool):
+            continue
+        try:
+            remaining = float(raw_fraction)
+        except (TypeError, ValueError):
+            continue
+        if not 0.0 <= remaining <= 1.0:
+            continue
+        if target in min_remaining and remaining >= min_remaining[target]:
+            continue
+        min_remaining[target] = remaining
+        buckets[target]["hourly"] = {
+            "usedPercent": round(max(0.0, (1.0 - remaining) * 100.0), 1),
+            "remainingPercent": round(min(100.0, remaining * 100.0), 1),
+            "resetTime": bucket.get("resetTime"),
+            "description": None,
+        }
+    return buckets
+
+
 def _antigravity_windows(group: dict[str, Optional[dict[str, Any]]]) -> list[Optional[dict[str, Any]]]:
     windows: list[Optional[dict[str, Any]]] = []
     hourly = group.get("hourly")
@@ -941,6 +990,15 @@ def build_antigravity_providers(
     """Return ``(gemini_provider, claude_gpt_provider, parsed_buckets)``."""
     quota_summary = antigravity_status.get("quotaSummary") if isinstance(antigravity_status, dict) else None
     buckets = parse_antigravity_quota_summary(quota_summary)
+    if isinstance(antigravity_status, dict) and antigravity_status.get("userQuota"):
+        fallback = parse_antigravity_user_quota(antigravity_status.get("userQuota"))
+        for group_key in ("gemini", "claude"):
+            if (
+                buckets[group_key]["hourly"] is None
+                and buckets[group_key]["weekly"] is None
+                and fallback[group_key]["hourly"] is not None
+            ):
+                buckets[group_key]["hourly"] = fallback[group_key]["hourly"]
     account = {"email": email, "plan": plan_name} if (email or plan_name) else None
 
     def entry(provider_id: str, group_key: str, missing_group: str) -> dict[str, Any]:

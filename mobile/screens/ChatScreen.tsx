@@ -6,7 +6,13 @@ import * as SecureStore from 'expo-secure-store';
 import { apiCall, clearConnection, uploadMedia, loadConnection, getActiveBaseUrl, getCachedBaseUrl, invalidateCachedBaseUrl, ServerNode, getSavedServers, getActiveServer, setActiveServerId, updateServerAlias, removeServer, pingAllServers } from '../utils/api';
 import ServerSwitcherModal from '../components/ServerSwitcherModal';
 import PairingScreen from './PairingScreen';
-import { getPromptAttachments, PromptAttachment } from '../utils/promptAttachments';
+import {
+  MAX_PROMPT_ATTACHMENTS,
+  getRemainingAttachmentSlots,
+  appendLocalAttachments,
+  getPromptAttachments,
+  PromptAttachment,
+} from '../utils/promptAttachments';
 import {
   isModelCatalog,
   ModelCatalog,
@@ -1206,27 +1212,50 @@ export default function ChatScreen({ onDisconnect }: ChatScreenProps) {
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [localAttachments, setLocalAttachments] = useState<PromptAttachment[]>([]);
+  const localAttachmentsRef = useRef<PromptAttachment[]>([]);
   const [inputText, setInputText] = useState('');
 
-  const addLocalAttachment = (uri: string, name: string, type: 'image' | 'video' | 'document' | 'audio') => {
-    if (localAttachments.length >= 5) {
-      Alert.alert("Limit Reached", "You can attach a maximum of 5 files.");
+  useEffect(() => {
+    localAttachmentsRef.current = localAttachments;
+  }, [localAttachments]);
+
+  const addLocalAttachments = (items: Omit<PromptAttachment, 'id'>[]) => {
+    if (items.length === 0) return;
+    const { next, added, skippedCount } = appendLocalAttachments(
+      localAttachmentsRef.current,
+      items,
+      MAX_PROMPT_ATTACHMENTS,
+    );
+    if (added.length === 0) {
+      Alert.alert("Limit Reached", `You can attach a maximum of ${MAX_PROMPT_ATTACHMENTS} files.`);
       return;
     }
-    setLocalAttachments(current => [
-      ...current,
-      {
-        id: `local_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`,
-        uri,
-        name,
-        type
-      }
-    ]);
-    showToast(`${type.charAt(0).toUpperCase() + type.slice(1)} attached`);
+
+    localAttachmentsRef.current = next;
+    setLocalAttachments(next);
+
+    if (skippedCount > 0) {
+      Alert.alert(
+        "Limit Reached",
+        `Attached ${added.length} of ${items.length} files (maximum ${MAX_PROMPT_ATTACHMENTS} per message).`,
+      );
+    } else if (added.length === 1) {
+      const single = added[0];
+      showToast(`${single.type.charAt(0).toUpperCase() + single.type.slice(1)} attached`);
+    } else {
+      const allImages = added.every((item) => item.type === 'image');
+      showToast(`${added.length} ${allImages ? 'images' : 'files'} attached`);
+    }
+  };
+
+  const addLocalAttachment = (uri: string, name: string, type: 'image' | 'video' | 'document' | 'audio') => {
+    addLocalAttachments([{ uri, name, type }]);
   };
 
   const removeLocalAttachment = (id: string) => {
-    setLocalAttachments(current => current.filter(item => item.id !== id));
+    const next = localAttachmentsRef.current.filter(item => item.id !== id);
+    localAttachmentsRef.current = next;
+    setLocalAttachments(next);
   };
 const [loading, setLoading] = useState(false);
 const [taskProgressEvents, setTaskProgressEvents] = useState<ChatTaskEvent[]>([]);
@@ -2795,6 +2824,11 @@ setPromptCursor(nextCursor);
 
   const handleGalleryPick = async () => {
     setIsPlusModalOpen(false);
+    const remainingSlots = getRemainingAttachmentSlots(localAttachmentsRef.current.length);
+    if (remainingSlots <= 0) {
+      Alert.alert("Limit Reached", `You can attach a maximum of ${MAX_PROMPT_ATTACHMENTS} files.`);
+      return;
+    }
     try {
       const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!permission.granted) {
@@ -2805,18 +2839,27 @@ setPromptCursor(nextCursor);
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images', 'videos'],
         quality: 0.9,
-        allowsMultipleSelection: false,
+        allowsMultipleSelection: remainingSlots > 1,
+        selectionLimit: remainingSlots,
+        orderedSelection: true,
       });
 
       if (result.canceled || result.assets.length === 0) return;
 
-      const asset = result.assets[0];
-      const isVid = asset.type === 'video' || Boolean(asset.uri.match(/\.(mp4|mov|mkv|webm)$/i));
-      const mediaType = isVid ? 'video' : 'image';
-      const ext = asset.uri.split('.').pop() || (isVid ? 'mp4' : 'jpg');
-      const filename = asset.fileName || `gallery_${Date.now()}.${ext}`;
+      const baseTimestamp = Date.now();
+      const pickedItems: Omit<PromptAttachment, 'id'>[] = result.assets.map((asset, index) => {
+        const isVid = asset.type === 'video' || Boolean(asset.uri.match(/\.(mp4|mov|mkv|webm)$/i));
+        const mediaType: PromptAttachment['type'] = isVid ? 'video' : 'image';
+        const ext = asset.uri.split('.').pop() || (isVid ? 'mp4' : 'jpg');
+        const filename = asset.fileName || `gallery_${baseTimestamp}_${index + 1}.${ext}`;
+        return {
+          uri: asset.uri,
+          name: filename,
+          type: mediaType,
+        };
+      });
 
-      addLocalAttachment(asset.uri, filename, mediaType as any);
+      addLocalAttachments(pickedItems);
     } catch (err: any) {
       Alert.alert("Error", err?.message || "Could not select media.");
     }
@@ -4556,33 +4599,51 @@ setQueuedPromptList(nextQueue);
             ) : (
               <>
                 {localAttachments.length > 0 && (
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    contentContainerStyle={styles.attachmentPreviewContainer}
-                  >
-                    {localAttachments.map((item) => (
-                      <View key={item.id} style={styles.attachmentThumbnailWrapper}>
-                        {item.type === 'image' || item.type === 'video' ? (
-                          <Image source={{ uri: item.uri }} style={styles.attachmentThumbnail} />
-                        ) : (
-                          <View style={[styles.attachmentDocumentIcon, { backgroundColor: theme.bgSecondary, borderColor: theme.borderColor }]}>
-                            <Text style={{ fontSize: 24 }}>{item.type === 'audio' ? '🎤' : '📄'}</Text>
-                            <Text style={[styles.attachmentDocumentText, { color: theme.textSecondary }]} numberOfLines={1}>
-                              {item.name}
-                            </Text>
-                          </View>
-                        )}
-                        <TouchableOpacity
-                          style={styles.attachmentDeleteBtn}
-                          activeOpacity={0.7}
-                          onPress={() => removeLocalAttachment(item.id)}
-                        >
-                          <Text style={styles.attachmentDeleteText}>×</Text>
-                        </TouchableOpacity>
+                  <View>
+                    <View style={styles.attachmentCountRow}>
+                      <View style={[styles.attachmentCountBadge, { backgroundColor: theme.bgSecondary, borderColor: theme.borderColor }]}>
+                        <Text style={[styles.attachmentCountText, { color: theme.textSecondary }]}>
+                          {`${localAttachments.length}/${MAX_PROMPT_ATTACHMENTS} attached`}
+                        </Text>
                       </View>
-                    ))}
-                  </ScrollView>
+                    </View>
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      contentContainerStyle={styles.attachmentPreviewContainer}
+                    >
+                      {localAttachments.map((item) => (
+                        <View key={item.id} style={styles.attachmentThumbnailWrapper}>
+                          {item.type === 'image' || item.type === 'video' ? (
+                            <Image source={{ uri: item.uri }} style={styles.attachmentThumbnail} />
+                          ) : (
+                            <View style={[styles.attachmentDocumentIcon, { backgroundColor: theme.bgSecondary, borderColor: theme.borderColor }]}>
+                              <Text style={{ fontSize: 24 }}>{item.type === 'audio' ? '🎤' : '📄'}</Text>
+                              <Text style={[styles.attachmentDocumentText, { color: theme.textSecondary }]} numberOfLines={1}>
+                                {item.name}
+                              </Text>
+                            </View>
+                          )}
+                          <TouchableOpacity
+                            style={styles.attachmentDeleteBtn}
+                            activeOpacity={0.7}
+                            onPress={() => removeLocalAttachment(item.id)}
+                          >
+                            <Text style={styles.attachmentDeleteText}>×</Text>
+                          </TouchableOpacity>
+                        </View>
+                      ))}
+                      {localAttachments.length < MAX_PROMPT_ATTACHMENTS && !uploadingMedia && !isPromptDisabled && (
+                        <TouchableOpacity
+                          style={[styles.attachmentAddMoreBtn, { backgroundColor: theme.bgSecondary, borderColor: theme.borderColor }]}
+                          activeOpacity={0.75}
+                          onPress={handleGalleryPick}
+                        >
+                          <Text style={[styles.attachmentAddMoreText, { color: theme.textSecondary }]}>＋</Text>
+                        </TouchableOpacity>
+                      )}
+                    </ScrollView>
+                  </View>
                 )}
                 <TextInput
                   ref={promptInputRef}
@@ -4844,7 +4905,14 @@ setQueuedPromptList(nextQueue);
                 <Text style={[styles.contextMenuIcon, { color: theme.textSecondary }]}>🖼</Text>
                 <View style={styles.contextMenuTextBlock}>
                   <Text style={[styles.contextMenuTitle, { color: theme.textPrimary }]}>Gallery</Text>
-                  <Text style={[styles.contextMenuDesc, { color: theme.textSecondary }]}>Choose images or videos from library</Text>
+                  <Text style={[styles.contextMenuDesc, { color: theme.textSecondary }]}>
+                    {(() => {
+                      const remainingSlots = getRemainingAttachmentSlots(localAttachments.length);
+                      return remainingSlots > 0
+                        ? `Choose up to ${remainingSlots} images or videos (max ${MAX_PROMPT_ATTACHMENTS})`
+                        : `Limit reached (${MAX_PROMPT_ATTACHMENTS}/${MAX_PROMPT_ATTACHMENTS})`;
+                    })()}
+                  </Text>
                 </View>
               </TouchableOpacity>
 
@@ -6457,6 +6525,21 @@ queuedPromptBubble: {
   promptInputCardDisabled: {
     opacity: 0.72,
   },
+  attachmentCountRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingBottom: 4,
+  },
+  attachmentCountBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  attachmentCountText: {
+    fontSize: 11,
+    fontWeight: '600',
+  },
   attachmentPreviewContainer: {
     flexDirection: 'row',
     gap: 12,
@@ -6472,6 +6555,19 @@ queuedPromptBubble: {
     width: 64,
     height: 64,
     borderRadius: 12,
+  },
+  attachmentAddMoreBtn: {
+    width: 64,
+    height: 64,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  attachmentAddMoreText: {
+    fontSize: 22,
+    fontWeight: '600',
   },
   attachmentDocumentIcon: {
     width: 64,

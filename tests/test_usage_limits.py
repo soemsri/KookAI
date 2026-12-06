@@ -364,6 +364,102 @@ class AntigravityDirectRefreshTests(unittest.TestCase):
             prof_email = main.get_profile_oauth_email({"profile_root": profile_root})
             self.assertEqual(prof_email, "ultra.user@example.com")
 
+    def test_cloudcode_falls_back_to_retrieve_user_quota_when_summary_omits_gemini(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as profile_root:
+            tok_dir = os.path.join(profile_root, ".gemini", "antigravity-cli")
+            os.makedirs(tok_dir, exist_ok=True)
+            with open(os.path.join(tok_dir, "antigravity-oauth-token"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "token": {
+                            "access_token": "live-oauth-tok",
+                            "refresh_token": "refresh-tok",
+                            "token_type": "Bearer",
+                            "expiry": "2099-01-01T00:00:00Z",
+                        },
+                        "id_token_email": "ultra.user@example.com",
+                    },
+                    f,
+                )
+
+            class FakeResp:
+                def __init__(self, payload, status=200):
+                    self._raw = json.dumps(payload).encode("utf-8")
+                    self.status = status
+
+                def read(self):
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            seen_urls = []
+
+            def fake_urlopen(req, timeout=None, context=None):
+                seen_urls.append(req.full_url)
+                if "retrieveUserQuotaSummary" in req.full_url:
+                    return FakeResp(
+                        {
+                            "groups": [
+                                {
+                                    "displayName": "Claude and GPT models",
+                                    "buckets": [
+                                        {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1},
+                                        {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1},
+                                    ],
+                                }
+                            ]
+                        }
+                    )
+                if "retrieveUserQuota" in req.full_url:
+                    return FakeResp(
+                        {
+                            "buckets": [
+                                {"modelId": "gemini-3-flash", "remainingFraction": 0.92, "resetTime": "2026-12-06T05:30:55Z"},
+                                {"modelId": "tab_flash_lite_preview", "remainingFraction": 0.1},
+                            ]
+                        }
+                    )
+                if "loadCodeAssist" in req.full_url:
+                    return FakeResp({"paidTier": {"name": "Google AI Ultra"}})
+                raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+            with patch("main.urllib.request.urlopen", side_effect=fake_urlopen):
+                status = main.fetch_antigravity_language_server_quota(profile_root)
+
+            self.assertIsNotNone(status)
+            self.assertTrue(any(u.endswith("v1internal:retrieveUserQuota") for u in seen_urls))
+
+            with (
+                patch("main.verify_authorization"),
+                patch("main.get_default_profile", return_value=None),
+                patch("main.antigravity_signed_in", return_value=True),
+                patch("main.fetch_claude_account_usage", return_value=signed_out("claude")),
+                patch("main.fetch_codex_account_status", return_value=codex_logged_out()),
+                patch("main.fetch_antigravity_language_server_quota", return_value=status),
+                patch("main.fetch_kimi_account_usage", return_value=signed_out("kimi")),
+                patch("main.fetch_grok_account_usage", return_value=signed_out("grok")),
+                patch("main.fetch_muse_account_status", return_value=signed_out("muse")),
+                patch("main.fetch_deepseek_account_usage", return_value=signed_out("deepseek")),
+                patch("main.fetch_zai_account_usage", return_value=signed_out("zai")),
+            ):
+                data = TestClient(main.app).get("/api/usage-limits?refresh=true").json()
+
+            self.assertEqual(data["providers"]["antigravity"]["status"], pu.STATUS_OK)
+            self.assertTrue(data["providers"]["antigravity"]["available"])
+            self.assertEqual(data["providers"]["antigravity"]["hourly"]["usedPercent"], 8.0)
+            self.assertIsNone(data["providers"]["antigravity"]["weekly"])
+            self.assertEqual(data["geminiHourlyPercent"], 8.0)
+            self.assertIsNone(data["geminiWeeklyPercent"])
+            self.assertTrue(data["geminiRateLimits"]["available"])
+            self.assertEqual(data["providers"]["antigravity_claude"]["status"], pu.STATUS_OK)
+
 
 if __name__ == "__main__":
     unittest.main()

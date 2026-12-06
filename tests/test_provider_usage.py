@@ -302,6 +302,67 @@ class AntigravityProviderTests(unittest.TestCase):
         self.assertEqual(claude["status"], pu.STATUS_UNAVAILABLE)
         self.assertIn("no Claude/GPT quota windows", claude["description"])
 
+    def test_user_quota_fallback_parses_hourly_only_and_prefers_quota_summary(self):
+        # Reject invalid fractions and tab_ autocomplete buckets, keep most-constrained Gemini bucket
+        for bad in [None, "invalid", -0.1, 1.2, float("nan"), float("inf"), True]:
+            with self.subTest(value=bad):
+                parsed = pu.parse_antigravity_user_quota(
+                    {"buckets": [{"modelId": "gemini-3-flash", "remainingFraction": bad}]}
+                )
+                self.assertIsNone(parsed["gemini"]["hourly"])
+                self.assertIsNone(parsed["gemini"]["weekly"])
+
+        parsed = pu.parse_antigravity_user_quota(
+            {
+                "buckets": [
+                    {"modelId": "tab_flash_lite_preview", "remainingFraction": 0.1},
+                    {"modelId": "gemini-4-hydrogen-sonar", "remainingFraction": 0.92, "resetTime": "2026-12-06T05:30:55Z"},
+                    {"modelId": "gemini-3-flash", "remainingFraction": 0.85, "resetTime": "2026-12-06T05:30:55Z"},
+                    {"modelId": "claude-opus-5-5-high", "remainingFraction": 0.99, "resetTime": "2026-12-06T06:29:34Z"},
+                ]
+            }
+        )
+        self.assertIsNone(parsed["gemini"]["weekly"])
+        self.assertEqual(parsed["gemini"]["hourly"]["usedPercent"], 15.0)
+        self.assertEqual(parsed["gemini"]["hourly"]["remainingPercent"], 85.0)
+        self.assertEqual(parsed["gemini"]["hourly"]["resetTime"], "2026-12-06T05:30:55Z")
+        self.assertEqual(parsed["claude"]["hourly"]["usedPercent"], 1.0)
+        self.assertIsNone(parsed["claude"]["weekly"])
+
+        # build_antigravity_providers uses userQuota for Gemini when quotaSummary omits Gemini,
+        # while preferring quotaSummary windows for groups that already have them.
+        gemini, claude, buckets = pu.build_antigravity_providers(
+            {
+                "quotaSummary": {
+                    "groups": [
+                        {
+                            "displayName": "Claude and GPT models",
+                            "buckets": [
+                                {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0},
+                                {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+                            ],
+                        }
+                    ]
+                },
+                "userQuota": {
+                    "buckets": [
+                        {"modelId": "gemini-3-flash", "remainingFraction": 0.8, "resetTime": "2026-12-06T05:30:55Z"},
+                        {"modelId": "claude-opus-5-5-high", "remainingFraction": 0.5, "resetTime": "2026-12-06T06:29:34Z"},
+                    ]
+                },
+            },
+            signed_in=True,
+            plan_name="Google AI Ultra",
+            email="u@example.com",
+        )
+        self.assertEqual(gemini["status"], pu.STATUS_OK)
+        self.assertTrue(gemini["available"])
+        self.assertEqual(gemini["hourly"]["usedPercent"], 20.0)
+        self.assertIsNone(gemini["weekly"])
+        self.assertIsNone(buckets["gemini"]["weekly"])
+        self.assertEqual(claude["status"], pu.STATUS_OK)
+        self.assertEqual(claude["hourly"]["usedPercent"], 0.0)
+
     def test_antigravity_signed_in_checks_windows_credential_for_default_home_only(self):
         from unittest.mock import patch
 

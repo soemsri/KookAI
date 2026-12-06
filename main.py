@@ -151,6 +151,7 @@ from provider_usage import (
     fetch_kimi_account_usage,
     fetch_muse_account_status,
     fetch_zai_account_usage,
+    parse_antigravity_quota_summary,
     provider_from_claude_cli_snapshot,
     read_macos_antigravity_credential,
     read_windows_antigravity_credential,
@@ -6960,19 +6961,31 @@ async def upload_media_endpoint(conversation_id: str, filename: str, request: Re
     except (OSError, ValueError) as e:
         raise HTTPException(status_code=400, detail=f"Invalid upload path: {e}")
             
-    # Save the file as media__<current_timestamp_millis>.<ext>
+    # Save the file as media__<current_timestamp_millis>.<ext>, advancing millis
+    # atomically on collision so rapid multi-image uploads never overwrite each other.
     safe_filename = os.path.basename(filename or "file.png")
     ext = os.path.splitext(safe_filename)[1] or ".png"
     if len(ext.encode("utf-8")) > 20 or "\x00" in ext:
         ext = ".png"
     millis = int(datetime.datetime.now().timestamp() * 1000)
-    target_filename = f"media__{millis}{ext}"
-    target_path = os.path.join(folder, target_filename)
-    
+
     try:
         content = await request.body()
-        with open(target_path, "wb") as f:
-            f.write(content)
+        target_filename = None
+        target_path = None
+        for offset in range(1000):
+            candidate_name = f"media__{millis + offset}{ext}"
+            candidate_path = os.path.join(folder, candidate_name)
+            try:
+                with open(candidate_path, "xb") as f:
+                    f.write(content)
+                target_filename = candidate_name
+                target_path = candidate_path
+                break
+            except FileExistsError:
+                continue
+        if target_path is None or target_filename is None:
+            raise HTTPException(status_code=500, detail="Could not allocate unique media filename")
         logging.info(f"Successfully uploaded media file: {target_path}")
         
         # Add to pending media list
@@ -6982,6 +6995,8 @@ async def upload_media_endpoint(conversation_id: str, filename: str, request: Re
             pending_media[actual_cid].append(target_path)
         
         return JSONResponse(content={"status": "success", "filename": target_filename, "path": target_path})
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to upload file: {str(e)}")
 
@@ -7418,6 +7433,7 @@ def fetch_antigravity_cloudcode_quota(profile_root: Optional[str] = None) -> Opt
     }
 
     quota_summary = None
+    user_quota = None
     user_status = {}
 
     # Extract email from token metadata (email / id_token_email / JWT id_token)
@@ -7454,6 +7470,39 @@ def fetch_antigravity_cloudcode_quota(profile_root: Optional[str] = None) -> Opt
     except Exception as exc:
         logging.debug(f"retrieveUserQuotaSummary error: {exc}")
 
+    # 1b. Fallback: retrieveUserQuota if retrieveUserQuotaSummary omitted Gemini buckets
+    parsed_summary = parse_antigravity_quota_summary(quota_summary)
+    if not (parsed_summary["gemini"]["weekly"] or parsed_summary["gemini"]["hourly"]):
+        try:
+            req_uq = urllib.request.Request(
+                "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
+                data=json.dumps({}).encode("utf-8"),
+                headers=headers,
+            )
+            with urllib.request.urlopen(req_uq, timeout=3.5) as resp:
+                if resp.status == 200:
+                    user_quota = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                fresh_tok = _do_refresh()
+                if fresh_tok:
+                    access_token = fresh_tok
+                    headers["Authorization"] = f"Bearer {access_token}"
+                    try:
+                        req_uq = urllib.request.Request(
+                            "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
+                            data=json.dumps({}).encode("utf-8"),
+                            headers=headers,
+                        )
+                        with urllib.request.urlopen(req_uq, timeout=3.5) as resp:
+                            if resp.status == 200:
+                                user_quota = json.loads(resp.read().decode("utf-8"))
+                    except Exception:
+                        pass
+            logging.debug(f"retrieveUserQuota error: {exc}")
+        except Exception as exc:
+            logging.debug(f"retrieveUserQuota error: {exc}")
+
     # 2. loadCodeAssist for user tier
     try:
         req = urllib.request.Request(
@@ -7476,11 +7525,14 @@ def fetch_antigravity_cloudcode_quota(profile_root: Optional[str] = None) -> Opt
         if email:
             user_status["email"] = email
 
-    if quota_summary or user_status:
-        return {
+    if quota_summary or user_quota or user_status:
+        payload: dict[str, Any] = {
             "userStatus": user_status,
             "quotaSummary": quota_summary,
         }
+        if user_quota:
+            payload["userQuota"] = user_quota
+        return payload
     return None
 
 def fetch_antigravity_language_server_quota(profile_root: Optional[str] = None) -> Optional[dict[str, Any]]:
@@ -7489,7 +7541,10 @@ def fetch_antigravity_language_server_quota(profile_root: Optional[str] = None) 
     cloud_quota = None
     try:
         cloud_quota = fetch_antigravity_cloudcode_quota(profile_root)
-        if cloud_quota and (cloud_quota.get("quotaSummary") or {}).get("groups"):
+        if cloud_quota and (
+            (cloud_quota.get("quotaSummary") or {}).get("groups")
+            or (cloud_quota.get("userQuota") or {}).get("buckets")
+        ):
             return cloud_quota
     except Exception as exc:
         logging.debug(f"Direct Cloud Code quota fetch failed: {exc}")
