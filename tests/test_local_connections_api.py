@@ -1,6 +1,8 @@
 """Connection checks must refresh inventory without logging in or changing defaults."""
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -128,3 +130,91 @@ class LocalConnectionAPITests(unittest.TestCase):
                 response = getattr(self.client, method)(path)
                 self.assertEqual(response.status_code, 400)
                 self.assertIn("KOOKAI_LOCAL_LLM_URL", response.json()["detail"])
+
+    def _with_temp_env(self, initial_text: str):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env_path = Path(tmp.name) / ".env"
+        env_path.write_text(initial_text, encoding="utf-8")
+        orig_mtime = main._local_env_file_mtime_ns
+        orig_keys = set(main._local_env_file_keys)
+
+        def restore_state():
+            main._local_env_file_mtime_ns = orig_mtime
+            main._local_env_file_keys = orig_keys
+
+        self.addCleanup(restore_state)
+        return env_path
+
+    def test_env_file_mtime_change_hot_reloads_local_url_without_restart(self):
+        env_path = self._with_temp_env("KOOKAI_LOCAL_LLM_URL=http://127.0.0.1:1111/v1\n")
+        main._local_env_file_mtime_ns = None
+        main._local_env_file_keys = set()
+        with patch.object(main, "ENV_FILE_PATH", env_path):
+            status_1 = self.client.get("/api/local/status")
+            self.assertEqual(status_1.status_code, 200)
+            self.assertEqual(status_1.json()["url"], "http://127.0.0.1:1111/v1")
+
+            # Unchanged mtime must not clobber explicit os.environ overrides.
+            with patch.dict(os.environ, {"KOOKAI_LOCAL_LLM_URL": "http://127.0.0.1:2222/v1"}):
+                status_override = self.client.get("/api/local/status")
+                self.assertEqual(status_override.json()["url"], "http://127.0.0.1:2222/v1")
+
+            # Editing .env with a newer mtime hot-reloads into status & runtime catalog.
+            prev_mtime = env_path.stat().st_mtime_ns
+            env_path.write_text("KOOKAI_LOCAL_LLM_URL=http://127.0.0.1:3333/v1\n", encoding="utf-8")
+            os.utime(env_path, ns=(prev_mtime + 1_000_000_000, prev_mtime + 1_000_000_000))
+
+            status_2 = self.client.get("/api/local/status")
+            self.assertEqual(status_2.status_code, 200)
+            self.assertEqual(status_2.json()["url"], "http://127.0.0.1:3333/v1")
+
+            with patch.object(local_backend, "_request", return_value=iter([{"data": [{"id": "reloaded-model"}]}])):
+                catalog = main.load_runtime_model_catalog()
+            self.assertIn("local/reloaded-model", [m["cli_model"] for m in catalog["models"] if m["provider"] == "local"])
+
+    def test_connect_accepts_new_url_persists_to_env_and_discovers_models(self):
+        initial = (
+            "# Keep this comment\n"
+            "GROQ_API_KEY=keep-me\n"
+            "KOOKAI_LOCAL_LLM_URL=http://127.0.0.1:1234/v1\n"
+        )
+        env_path = self._with_temp_env(initial)
+        main._local_env_file_mtime_ns = env_path.stat().st_mtime_ns
+        main._local_env_file_keys = {"KOOKAI_LOCAL_LLM_URL"}
+        with patch.object(main, "ENV_FILE_PATH", env_path), \
+             patch.object(local_backend, "_request", return_value=iter([{"data": [{"id": "Qwen4-35B-A3B"}]}])):
+            response = self.client.post("/api/local/connect", json={"url": "http://192.168.1.193:8080"})
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["status"], "ready")
+        self.assertEqual(data["url"], "http://192.168.1.193:8080/v1")
+        self.assertEqual(data["models"][0]["label"], "Qwen4-35B-A3B (Local)")
+        saved = env_path.read_text(encoding="utf-8")
+        self.assertIn("# Keep this comment", saved)
+        self.assertIn("GROQ_API_KEY=keep-me", saved)
+        self.assertIn("KOOKAI_LOCAL_LLM_URL=http://192.168.1.193:8080/v1", saved)
+
+    def test_connect_rejects_invalid_url_without_mutating_env(self):
+        initial = "KOOKAI_LOCAL_LLM_URL=http://127.0.0.1:1234/v1\n"
+        env_path = self._with_temp_env(initial)
+        main._local_env_file_mtime_ns = env_path.stat().st_mtime_ns
+        main._local_env_file_keys = {"KOOKAI_LOCAL_LLM_URL"}
+        with patch.object(main, "ENV_FILE_PATH", env_path):
+            for bad_url in ("file:///etc/passwd", "http://user:pass@127.0.0.1:8080/v1"):
+                response = self.client.post("/api/local/connect", json={"url": bad_url})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("KOOKAI_LOCAL_LLM_URL", response.json()["detail"])
+        self.assertEqual(env_path.read_text(encoding="utf-8"), initial)
+        self.assertEqual(os.environ.get("KOOKAI_LOCAL_LLM_URL"), "http://127.0.0.1:1234")
+
+    def test_remote_clients_cannot_update_local_url(self):
+        initial = "KOOKAI_LOCAL_LLM_URL=http://127.0.0.1:1234/v1\n"
+        env_path = self._with_temp_env(initial)
+        main._local_env_file_mtime_ns = env_path.stat().st_mtime_ns
+        main._local_env_file_keys = {"KOOKAI_LOCAL_LLM_URL"}
+        with patch.object(main, "ENV_FILE_PATH", env_path), \
+             patch.object(main, "can_manage_cli_connections", return_value=False):
+            response = self.client.post("/api/local/connect", json={"url": "http://192.168.1.193:8080"})
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(env_path.read_text(encoding="utf-8"), initial)

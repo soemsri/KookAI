@@ -2110,14 +2110,18 @@ document.addEventListener("DOMContentLoaded", () => {
         value.slice("file://".length),
       );
     const isAbsoluteServerPath = /^\/(?:root|home|opt|var|tmp|mnt|srv|workspace|Users)\//i.test(value);
-    if (isServerFileUri || isAbsoluteServerPath) {
-      let serverPath = isServerFileUri ? value.slice("file://".length) : value;
+    const windowsPathMatch = value.match(/^(?:file:\/\/\/?)?([a-zA-Z]:[\\/].+)$/);
+    if (isServerFileUri || isAbsoluteServerPath || windowsPathMatch) {
+      let serverPath = windowsPathMatch
+        ? windowsPathMatch[1]
+        : (isServerFileUri ? value.slice("file://".length) : value);
       try {
         serverPath = decodeURIComponent(serverPath);
       } catch (e) {
         // Preserve the path when a model returns malformed escaping.
       }
-      return `/api/media?path=${encodeURIComponent(serverPath)}`;
+      const filename = serverPath.split(/[\\/]/).pop() || "media";
+      return `/api/media/${encodeURIComponent(filename)}?path=${encodeURIComponent(serverPath)}`;
     }
     return value;
   }
@@ -2760,6 +2764,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const localConnectBtn = document.getElementById("localConnectBtn");
   const localConnectionStatus = document.getElementById("localConnectionStatus");
   const localConnectionUrl = document.getElementById("localConnectionUrl");
+  const localConnectionUrlInput = document.getElementById("localConnectionUrlInput");
   const localConnectionMessage = document.getElementById("localConnectionMessage");
   let localConnectionLoading = false;
 
@@ -2777,10 +2782,19 @@ document.addEventListener("DOMContentLoaded", () => {
       localConnectionMessage.classList.remove("error");
     }
     try {
-      const response = await fetch(connect ? "/api/local/connect" : "/api/local/status", {
+      const fetchOptions = {
         method: connect ? "POST" : "GET",
         signal: controller.signal
-      });
+      };
+      if (connect && localConnectionUrlInput) {
+        const editedUrl = localConnectionUrlInput.value.trim();
+        const currentUrl = (localConnectionUrl.textContent || "").trim();
+        if (editedUrl && editedUrl !== currentUrl) {
+          fetchOptions.headers = { "Content-Type": "application/json" };
+          fetchOptions.body = JSON.stringify({ url: editedUrl });
+        }
+      }
+      const response = await fetch(connect ? "/api/local/connect" : "/api/local/status", fetchOptions);
       // An old backend falls through to StaticFiles: GET returns 404, POST 405.
       if (response.status === 404 || response.status === 405) {
         throw new Error("Restart KookAI to enable Local LLM connections, then refresh this page.");
@@ -2788,6 +2802,9 @@ document.addEventListener("DOMContentLoaded", () => {
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Could not check the local server.");
       localConnectionUrl.textContent = data.url;
+      if (localConnectionUrlInput && (!connect || localConnectionUrlInput.value.trim() !== data.url)) {
+        localConnectionUrlInput.value = data.url;
+      }
       if (connect) {
         // Refresh even an empty inventory to remove models that have stopped.
         if (!renderModelCatalog(data.catalog)) throw new Error("Could not update the model list. Try Connect again.");
@@ -2809,7 +2826,7 @@ document.addEventListener("DOMContentLoaded", () => {
           ? (data.harness?.enabled
             ? `Found ${data.models.length} model${data.models.length === 1 ? "" : "s"}: ${data.models.map(model => model.label).join(", ")}. Choose a model under Local LLM in chat. ${harnessModeNote}`
             : `Found ${data.models.length} model${data.models.length === 1 ? "" : "s"}: ${data.models.map(model => model.label).join(", ")}. Choose a model under Local LLM in chat. Text chat only; install ${harnessName} CLI below to enable workspace tools.`)
-          : "No models found. Start the local server and load a model, then try Connect again. To use another address, set KOOKAI_LOCAL_LLM_URL in the server’s .env and restart KookAI.";
+          : "No models found. Start the local server and load a model, or enter another server address above (or in .env) and click Connect.";
         localConnectionMessage.classList.toggle("error", !ready);
       }
     } catch (error) {
@@ -2829,6 +2846,12 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   localConnectBtn?.addEventListener("click", () => loadLocalConnection(true));
+  localConnectionUrlInput?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      loadLocalConnection(true);
+    }
+  });
 
   function setModelCatalogMessage(message, isError = false) {
     if (!modelCatalogMessage) return;

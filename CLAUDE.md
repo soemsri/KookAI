@@ -6,7 +6,7 @@
 - Whenever `/grill-me` or `/grill-with-docs` slash command is used across any AI agent (agy, Claude, codex, Kimi, grok), ask questions and converse entirely in **Thai (ภาษาไทย)**.
 
 ## KookAI Design & Architecture Alignment Rule
-- Always inspect [alignment_preferences.json](file:///root/Desktop/KookAI/alignment_preferences.json) when working on model provider orchestration or UI fallback notifications.
+- Always inspect [alignment_preferences.json](alignment_preferences.json) when working on model provider orchestration or UI fallback notifications.
 - Ensure model provider failover priorities are maintained across `cli_manager.py`, `main.py`, and related backend modules.
 
 ---

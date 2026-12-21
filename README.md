@@ -230,6 +230,32 @@ capabilities (`thinking`), and other compatible servers determine which models
 their `/v1/models` endpoint exposes. Update the mobile client (`1.0.7+`) for
 support of the `local` catalog provider.
 
+#### Optional second local endpoint: DGX Spark ×2 · DeepSeek-V4.1-Flash-1214
+
+KookAI can list the DGX Spark `DeepSeek-V4.1-Flash-1214` model alongside the
+primary Local LLM endpoint (for example Qwen4). The DGX API is loopback-only on
+the head, so KookAI opens its own SSH forward on an ephemeral loopback port
+using the same verified key auth + `known_hosts` as
+`reports/dgx1214-20261216/desktop.py`, reads the readiness status and API key
+over SSH (the key stays in memory only), health-checks `/v1/models`, and
+reconnects with backoff. The desktop harness launcher does not need to stay
+open. Enable it in `.env`:
+
+```dotenv
+KOOKAI_DGX1214_ENABLED=1
+KOOKAI_DGX1214_SSH_HOST=super@192.168.1.200
+```
+
+Models from both endpoints appear under the `local` provider in
+`GET /api/models?include_local=true` (tagged with a non-secret `local_endpoint`
+of `primary` or `dgx1214`), so the existing mobile app lists and chats with both.
+The DGX model is routed through DeepSeek Harness with the verified cluster
+profile (chat-template `enable_thinking`, 1M context, 32768 default max tokens,
+50 images, `read_image` vision input); Qwen4 keeps its existing
+`KOOKAI_DSH_*` settings. See
+[docs/dgx1214-local-endpoint.md](docs/dgx1214-local-endpoint.md) for every
+`KOOKAI_DGX1214_*` key, the mobile notes, live verification and rollback.
+
 For Exo models that advertise a Thinking toggle, KookAI passes the selected
 value to Qwen's OpenAI request as `enable_thinking`. The setting is scoped to
 each invocation using a temporary settings file; Qwen session storage and

@@ -2023,6 +2023,23 @@ body {
   color: var(--status-red);
 }
 
+.cli-local-url-input {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.cli-local-url-input:focus {
+  outline: 2px solid color-mix(in srgb, var(--accent-color) 45%, transparent);
+  border-color: var(--accent-color);
+}
+
 .model-catalog-editor {
   width: 100%;
   min-height: 320px;

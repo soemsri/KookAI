@@ -53,6 +53,84 @@ class LocalBackendTests(unittest.TestCase):
         self.assertFalse(models[0]['capabilities']['thinking'])
         self.assertFalse(models[0]['capabilities']['vision'])
 
+    def test_llamacpp_discovers_vision_and_thinking_from_models_and_props(self):
+        models_payload = {
+            'data': [
+                {
+                    'id': 'Qwen4-35B-A3B',
+                    'owned_by': 'llamacpp',
+                    'architecture': {'input_modalities': ['text', 'image', 'video'], 'output_modalities': ['text']},
+                }
+            ]
+        }
+        props_payload = {
+            'modalities': {'vision': True, 'video': True, 'audio': False},
+            'chat_template_caps': {'supports_reasoning_effort': True},
+        }
+
+        def fake_request(path):
+            if path == 'models':
+                return iter([models_payload])
+            if path == '/props':
+                return iter([props_payload])
+            raise AssertionError(f'Unexpected request path: {path}')
+
+        with patch.object(lb, '_request', side_effect=fake_request) as req:
+            models = lb.discover_local_models(True)
+        self.assertEqual([c.args[0] for c in req.call_args_list], ['models', '/props'])
+        self.assertEqual(models[0]['cli_model'], 'local/Qwen4-35B-A3B')
+        self.assertTrue(models[0]['capabilities']['vision'])
+        self.assertTrue(models[0]['capabilities']['thinking'])
+
+        with patch.dict(os.environ, {'KOOKAI_LOCAL_VISION': '0', 'KOOKAI_LOCAL_THINKING': '0'}), \
+             patch.object(lb, '_request', side_effect=fake_request):
+            overridden = lb.discover_local_models(True)
+        self.assertFalse(overridden[0]['capabilities']['vision'])
+        self.assertFalse(overridden[0]['capabilities']['thinking'])
+
+    def test_llamacpp_props_failure_falls_back_gracefully(self):
+        models_payload = {
+            'data': [
+                {
+                    'id': 'Qwen4-35B-A3B',
+                    'owned_by': 'llamacpp',
+                    'architecture': {'input_modalities': ['text', 'image']},
+                }
+            ]
+        }
+
+        def fake_request(path):
+            if path == 'models':
+                return iter([models_payload])
+            if path == '/props':
+                raise RuntimeError('HTTP 404')
+            raise AssertionError(f'Unexpected request path: {path}')
+
+        with patch.object(lb, '_request', side_effect=fake_request):
+            models = lb.discover_local_models(True)
+        self.assertEqual(len(models), 1)
+        self.assertTrue(models[0]['capabilities']['vision'])
+        self.assertTrue(models[0]['capabilities']['thinking'])
+
+    def test_llamacpp_generic_model_discovers_capabilities_from_props(self):
+        models_payload = {'data': [{'id': 'custom-model', 'owned_by': 'llamacpp'}]}
+        props_payload = {
+            'modalities': {'vision': True},
+            'chat_template_caps': {'supports_reasoning_effort': True},
+        }
+
+        def fake_request(path):
+            if path == 'models':
+                return iter([models_payload])
+            if path == '/props':
+                return iter([props_payload])
+            raise AssertionError(f'Unexpected request path: {path}')
+
+        with patch.object(lb, '_request', side_effect=fake_request):
+            models = lb.discover_local_models(True)
+        self.assertTrue(models[0]['capabilities']['vision'])
+        self.assertTrue(models[0]['capabilities']['thinking'])
+
     def test_discovers_vision_capability_from_name_ollama_and_env(self):
         with patch.object(lb, '_request', return_value=iter([{'data': [{'id': 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp', 'owned_by': 'vllm'}]}])):
             vllm_vision = lb.discover_local_models(True)
@@ -79,6 +157,27 @@ class LocalBackendTests(unittest.TestCase):
              patch.object(lb, '_request', return_value=iter([{'data': [{'id': 'deepseek-ai/DeepSeek-V4-Flash-Vision-Exp', 'owned_by': 'vllm'}]}])):
             thinking_off = lb.discover_local_models(True)
         self.assertFalse(thinking_off[0]['capabilities']['thinking'])
+
+    def test_magnitude_model_uses_display_name_and_reasoning_efforts(self):
+        payload = {
+            'data': [
+                {
+                    'id': 'local:qwen4-35b-a3b-uncensored-q4_k_m:08246ba38eb5',
+                    'owned_by': 'folder',
+                    'name': 'Qwen4 35B A3B Uncensored',
+                    'reasoning': {
+                        'supported_efforts': ['none', 'low', 'high', 'xhigh'],
+                        'default_effort': 'high',
+                    },
+                }
+            ]
+        }
+        with patch.object(lb, '_request', return_value=iter([payload])):
+            models = lb.discover_local_models(True)
+        self.assertEqual(len(models), 1)
+        self.assertEqual(models[0]['label'], 'Qwen4 35B A3B Uncensored (Local)')
+        self.assertEqual(models[0]['cli_model'], 'local/local:qwen4-35b-a3b-uncensored-q4_k_m:08246ba38eb5')
+        self.assertTrue(models[0]['capabilities']['thinking'])
 
         with patch.dict(os.environ, {'KOOKAI_LOCAL_THINKING': '1'}), \
              patch.object(lb, '_request', return_value=iter([{'data': [{'id': 'generic-model', 'owned_by': 'vllm'}]}])):
@@ -272,3 +371,139 @@ class LocalChatIntegrationTests(unittest.TestCase):
         finally:
             release.set()
             server.shutdown(); server.server_close(); worker.join()
+
+
+class LocalEndpointRoutingTests(unittest.TestCase):
+    """Explicit non-default endpoint discovery/routing (the DGX 1214 tunnel)."""
+
+    def setUp(self):
+        lb._cache.clear()
+
+    def test_explicit_endpoint_discovery_tags_models_and_routes_auth(self):
+        captured = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                captured.append((self.path, self.headers.get("Authorization")))
+                payload = {
+                    "data": [
+                        {
+                            "id": "DeepSeek-V4.1-Flash-1214",
+                            "owned_by": "tensorfold",
+                            "reasoning": {"supported_efforts": ["low", "high"]},
+                            "capabilities": {"vision": True},
+                        }
+                    ]
+                }
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        base = f"http://127.0.0.1:{server.server_port}/v1"
+        try:
+            models = lb.discover_local_models(
+                True, base_url=base, api_key="sk-tf-explicit", endpoint="dgx1214"
+            )
+            self.assertEqual(captured[-1], ("/v1/models", "Bearer sk-tf-explicit"))
+            self.assertEqual(len(models), 1)
+            model = models[0]
+            self.assertEqual(model["local_endpoint"], "dgx1214")
+            self.assertEqual(model["label"], "DeepSeek-V4.1-Flash-1214 (Local)")
+            self.assertEqual(model["id"], "local-5f3b9dd69de0")
+            self.assertEqual(model["cli_model"], "local/DeepSeek-V4.1-Flash-1214")
+            self.assertEqual(model["provider"], "local")
+            self.assertEqual(model["usage_bucket"], "local")
+            self.assertTrue(model["capabilities"]["thinking"])
+            self.assertTrue(model["capabilities"]["vision"])
+
+            # Explicit empty key means no Authorization header; force bypasses cache.
+            lb.discover_local_models(
+                True, base_url=base, api_key="", endpoint="dgx1214"
+            )
+            self.assertEqual(captured[-1], ("/v1/models", None))
+
+            # Primary endpoint keeps the env-driven URL/key and is cached separately.
+            with patch.dict(
+                os.environ,
+                {
+                    "KOOKAI_LOCAL_LLM_URL": base,
+                    "KOOKAI_LOCAL_LLM_API_KEY": "primary-key",
+                },
+            ):
+                primary = lb.discover_local_models(True)
+            self.assertEqual(captured[-1], ("/v1/models", "Bearer primary-key"))
+            self.assertEqual(primary[0]["local_endpoint"], "primary")
+            self.assertEqual(primary[0]["id"], model["id"])
+            self.assertIn(("dgx1214", base), lb._cache)
+            self.assertIn(("primary", base), lb._cache)
+
+            # A cached non-default endpoint call must not re-contact the server.
+            before = len(captured)
+            cached = lb.discover_local_models(
+                False, base_url=base, api_key="sk-tf-explicit", endpoint="dgx1214"
+            )
+            self.assertEqual(len(captured), before)
+            self.assertEqual(cached[0]["id"], model["id"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
+
+    def test_complete_local_uses_explicit_endpoint_and_bearer(self):
+        captured = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                captured.append((self.path, self.headers.get("Authorization"), body))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}\n\n')
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"!"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        base = f"http://127.0.0.1:{server.server_port}/v1"
+        try:
+            model = {
+                "cli_model": "local/DeepSeek-V4.1-Flash-1214",
+                "capabilities": {"thinking": True},
+            }
+            # The primary env URL is deliberately unreachable: explicit endpoint must win.
+            with patch.dict(
+                os.environ,
+                {"KOOKAI_LOCAL_LLM_URL": "http://127.0.0.1:1/v1", "KOOKAI_LOCAL_LLM_API_KEY": "primary-key"},
+            ):
+                reply = lb.complete_local(
+                    model,
+                    [{"role": "user", "content": "x"}],
+                    thinking=True,
+                    base_url=base,
+                    api_key="sk-tf-explicit",
+                )
+            self.assertEqual(reply, "hi!")
+            self.assertEqual(len(captured), 1)
+            path, auth, body = captured[0]
+            self.assertEqual(path, "/v1/chat/completions")
+            self.assertEqual(auth, "Bearer sk-tf-explicit")
+            self.assertEqual(body["model"], "DeepSeek-V4.1-Flash-1214")
+            self.assertTrue(body["enable_thinking"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()

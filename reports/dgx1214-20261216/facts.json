@@ -1,0 +1,38 @@
+{
+  "nodes": [
+    {
+      "role": "HEAD",
+      "lan": "192.168.1.200",
+      "cx7": "192.168.100.88",
+      "hostname": "spark-1f36",
+      "gpu": "NVIDIA GB10",
+      "driver": "580.159.03",
+      "mem_gib": 121.7,
+      "disk_gib": 2200
+    },
+    {
+      "role": "WORKER",
+      "lan": "192.168.1.194",
+      "cx7": "192.168.100.77",
+      "hostname": "spark-3baf",
+      "gpu": "NVIDIA GB10",
+      "driver": "580.178.04",
+      "mem_gib": 121.7,
+      "disk_gib": 3344
+    }
+  ],
+  "rails": "rocep1s0f1 (GID 5) ↔ rocep1s0f1 (GID 5)",
+  "link": "200000 Mb/s",
+  "observed": "2026-12-16T16:55:23+07:00",
+  "recipe": "3f1096ca3ca9349a0058b26f87c24fbee4c54e06",
+  "weights": "deadcf390b3057d7d4b359ba26dc42fb9a071635",
+  "configured_context": 1048576,
+  "direct_tcp": {
+    "MiB_each_direction": 512,
+    "head_to_worker_Gbps": 23.25,
+    "worker_to_head_Gbps": 12.09,
+    "ping_avg_ms": 0.806
+  },
+  "recipe_initial": "67f7fe4b014efc6c3b8cde50aacdd0ced9df83c7",
+  "startup_history": "Original 67f7fe4 boot: rank 1 op 7 PoolExhausted; upgraded to official 3f1096ca including patches 0083/0084; original 1M context, 1.5M pool, vision and memory guards retained."
+}

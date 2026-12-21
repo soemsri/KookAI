@@ -26,6 +26,7 @@ import {
   recordModelSelection,
   serializeModelUsage,
 } from '../utils/modelOrdering';
+import { getMediaType, resolveMediaUrl } from '../utils/mediaUrl';
 import Svg, { Circle } from 'react-native-svg';
 import * as DocumentPicker from 'expo-document-picker';
 import { useEvent, useEventListener } from 'expo';
@@ -665,95 +666,6 @@ const getBadgeStyles = (modelName: string, isDark: boolean) => {
   return isDark
     ? { text: catalogBadge || 'AI', bg: 'rgba(107, 114, 128, 0.15)', color: '#9ca3af' }
     : { text: catalogBadge || 'AI', bg: '#e5e7eb', color: '#4b5563' };
-};
-
-const getMediaType = (url: string) => {
-  if (url.includes('type=image')) return 'image';
-  if (url.includes('type=video')) return 'video';
-  if (url.includes('type=audio')) return 'audio';
-  if (url.includes('type=document')) return 'document';
-
-  // Parse path parameter if it exists to extract correct extension
-  let targetUrl = url;
-  if (url.includes('path=')) {
-    const match = url.match(/[?&]path=([^&]+)/);
-    if (match && match[1]) {
-      targetUrl = decodeURIComponent(match[1]);
-    }
-  }
-
-  const ext = targetUrl.split('.').pop()?.split('?')[0]?.split('&')[0]?.toLowerCase();
-  if (['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'heic'].includes(ext || '')) {
-    return 'image';
-  }
-  if (['mp4', 'mov', 'm4v', '3gp', 'avi', 'mkv', 'webm'].includes(ext || '')) {
-    return 'video';
-  }
-  if (['mp3', 'm4a', 'wav', 'aac', 'ogg', 'flac'].includes(ext || '')) {
-    return 'audio';
-  }
-  return 'document';
-};
-
-/**
- * Resolve a Markdown media destination returned by a host-side tool.
- *
- * AiPASS (and a few other local tools) can return an absolute path such as
- * `/root/Desktop/AiPassport/.aipass-state/artifacts/image.png`. That path is
- * on the paired computer, not on the Android device, so it must be routed
- * through the authenticated host media endpoint. Mobile-local `file://` and
- * `content://` URIs are intentionally left untouched.
- */
-const resolveMediaUrl = (destination: string, baseUrl: string) => {
-  let value = (destination || '').trim();
-
-  // Markdown permits angle brackets around destinations containing spaces.
-  if (value.startsWith('<') && value.endsWith('>')) {
-    value = value.slice(1, -1).trim();
-  }
-
-  const isServerFileUri = value.startsWith('file:///') &&
-    /^\/(?:root|home|opt|var|tmp|mnt|srv|workspace|Users)\//i.test(
-      value.slice('file://'.length),
-    );
-  const isAbsoluteServerPath = /^\/(?:root|home|opt|var|tmp|mnt|srv|workspace|Users)\//i.test(value);
-
-  if (isServerFileUri || isAbsoluteServerPath) {
-    let serverPath = isServerFileUri
-      ? value.slice('file://'.length)
-      : value;
-    try {
-      serverPath = decodeURIComponent(serverPath);
-    } catch {
-      // Keep the original path when a model returns an invalid escape.
-    }
-    if (!baseUrl) return value;
-    const filename = serverPath.split('/').pop() || 'video.mp4';
-    return `${baseUrl}/api/media/${encodeURIComponent(filename)}?path=${encodeURIComponent(serverPath)}`;
-  }
-
-  // Upgrade older saved media links to the extension-preserving endpoint.
-  // expo-video on Android may otherwise reduce an extensionless endpoint to
-  // `/video.mp4`, dropping the authenticated API path and returning a 404.
-  if (value.startsWith('/api/media?')) {
-    const pathMatch = value.match(/[?&]path=([^&]+)/);
-    if (pathMatch?.[1]) {
-      try {
-        const filename = decodeURIComponent(pathMatch[1]).split('/').pop();
-        if (filename) {
-          value = value.replace('/api/media?', `/api/media/${encodeURIComponent(filename)}?`);
-        }
-      } catch {
-        // Keep the original endpoint if the saved path contains bad escaping.
-      }
-    }
-  }
-
-  if (value.startsWith('/api/')) {
-    return baseUrl ? `${baseUrl}${value}` : value;
-  }
-
-  return value;
 };
 
 const VideoPlayerView = ({ url, authToken }: { url: string; authToken?: string }) => {
@@ -2132,6 +2044,9 @@ fetchUsageLimits();
         setActiveServer(updatedActive);
         if (updatedActive && (updatedActive.connectionState === 'local' || updatedActive.connectionState === 'wan')) {
           setIsConnected(true);
+          if (updatedActive.token && updatedActive.token !== authToken) {
+            setAuthToken(updatedActive.token);
+          }
           if (updatedActive.url && updatedActive.url !== prevUrl) {
             setHostBaseUrl(updatedActive.url);
             fetchUsageLimits();
@@ -2149,6 +2064,7 @@ fetchUsageLimits();
   const handleSwitchServer = async (server: ServerNode) => {
     await setActiveServerId(server.id);
     setActiveServer(server);
+    setAuthToken(server.token || '');
     await refreshServerList();
 
     // Context Reset (Task 5.1 & 5.2)
@@ -4795,6 +4711,7 @@ setQueuedPromptList(nextQueue);
                   && (
                     getModelOption(selectedModel)?.supportsClaudeEffort
                     || getModelOption(selectedModel)?.thinkingRequired
+                    || getModelOption(selectedModel)?.supportsLocalThinking
                   )
                 )) && (
                   <View style={styles.codexOptionsRow}>
@@ -5636,11 +5553,13 @@ setQueuedPromptList(nextQueue);
                     )}
 
                     <Text style={[styles.settingsGroupTitle, { color: theme.textSecondary }]}>
-                      {isMuseModel(draftSettingsModel)
-                        ? 'Muse Reasoning'
-                        : isXaiModel(draftSettingsModel)
-                          ? 'Grok Reasoning'
-                          : 'Claude Thinking'}
+                      {getModelOption(draftSettingsModel)?.supportsLocalThinking
+                        ? 'Local Thinking'
+                        : isMuseModel(draftSettingsModel)
+                          ? 'Muse Reasoning'
+                          : isXaiModel(draftSettingsModel)
+                            ? 'Grok Reasoning'
+                            : 'Claude Thinking'}
                     </Text>
                     <View
                       style={[
@@ -5922,6 +5841,7 @@ setQueuedPromptList(nextQueue);
 const styles = StyleSheet.create({
   chatImage: {
     width: '100%',
+    minWidth: 220,
     height: 180,
     borderRadius: 8,
     marginTop: 4,

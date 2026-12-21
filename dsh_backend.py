@@ -26,7 +26,7 @@ DEFAULT_DSH_CONTEXT_WINDOW = 32768
 DEFAULT_DSH_MAX_TOKENS = 8192
 DEFAULT_DSH_STREAM_IDLE_TIMEOUT_MS = 1800000
 DEFAULT_DSH_REASONING_EFFORT = "low"
-VALID_DSH_REASONING_EFFORTS = {"low", "medium", "high"}
+VALID_DSH_REASONING_EFFORTS = {"low", "medium", "high", "xhigh"}
 
 
 def dsh_session_id(conversation_id: Optional[str]) -> Optional[str]:
@@ -266,8 +266,29 @@ def _optional_int_env(env: dict[str, str], name: str, *, allow_zero: bool = Fals
     return parsed if parsed > 0 else None
 
 
+def _optional_float_env(
+    env: dict[str, str], name: str, *, min_value: float = 0.0, max_value: float = 1.0
+) -> Optional[float]:
+    raw = str(env.get(name, "") or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return None
+    return parsed if min_value < parsed < max_value else None
+
+
 def _is_deepseek_v4_model(raw_model_id: str) -> bool:
     return "deepseek-v4" in (raw_model_id or "").lower()
+
+
+def _is_magnitude_local_model(base_url: str, raw_model_id: str) -> bool:
+    return "/inference/v1" in (base_url or "").lower() or (raw_model_id or "").startswith("local:")
+
+
+def _is_qwen4_model(raw_model_id: str) -> bool:
+    return "qwen4" in (raw_model_id or "").lower()
 
 
 def build_dsh_patch_document(
@@ -283,6 +304,8 @@ def build_dsh_patch_document(
 
     source_env = env if env is not None else os.environ
     is_ds_v4 = _is_deepseek_v4_model(raw_model_id)
+    is_magnitude = _is_magnitude_local_model(base_url, raw_model_id)
+    is_qwen4 = _is_qwen4_model(raw_model_id)
 
     context_window = _positive_int_env(
         source_env,
@@ -350,13 +373,17 @@ def build_dsh_patch_document(
     }
 
     if thinking_format == "chat-template":
+        thinking_key = (
+            str(source_env.get("KOOKAI_DSH_CHAT_TEMPLATE_THINKING_KEY", "") or "").strip()
+            or "thinking"
+        )
         compat: dict[str, Any] = {
             "supportsDeveloperRole": False,
             "maxTokensField": "max_tokens",
             "requiresReasoningContentOnAssistantMessages": True,
             "thinkingFormat": "chat-template",
             "chatTemplateKwargs": {
-                "thinking": {"$var": "thinking.enabled"},
+                thinking_key: {"$var": "thinking.enabled"},
                 "reasoning_effort": {
                     "$var": "thinking.effort",
                     "omitWhenOff": True,
@@ -374,15 +401,34 @@ def build_dsh_patch_document(
         )
     else:
         compat = {"supportsStore": False}
+        if is_magnitude or is_qwen4:
+            compat["supportsDeveloperRole"] = False
+            compat["maxTokensField"] = "max_tokens"
         if thinking is not None:
             compat["supportsReasoningEffort"] = True
             compat["thinkingFormat"] = thinking_format
-            model_entry["reasoningEfforts"] = {
-                "off": "none",
-                "low": "low",
-                "medium": "medium",
-                "high": "high",
-            }
+            if is_magnitude:
+                model_entry["reasoningEfforts"] = {
+                    "off": "none",
+                    "low": "low",
+                    "medium": "high",
+                    "high": "high",
+                }
+            elif is_qwen4:
+                model_entry["reasoningEfforts"] = {
+                    "off": "none",
+                    "low": "low",
+                    "medium": "high",
+                    "high": "high",
+                    "xhigh": "xhigh",
+                }
+            else:
+                model_entry["reasoningEfforts"] = {
+                    "off": "none",
+                    "low": "low",
+                    "medium": "medium",
+                    "high": "high",
+                }
             default_model["reasoningEffort"] = effort if thinking else "off"
 
     provider_config: dict[str, Any] = {
@@ -411,7 +457,7 @@ def build_dsh_patch_document(
             "maxRetries": retry_max_retries,
         }
 
-    return [
+    patch_entries: list[dict[str, Any]] = [
         {"id": "session-title-llm", "disabled": True},
         {
             "id": "llm-pi-ai",
@@ -423,6 +469,41 @@ def build_dsh_patch_document(
         },
         {"id": "agent-default-model", "config": default_model},
     ]
+
+    compaction_config: dict[str, Any] = {}
+    compaction_threshold = _optional_float_env(source_env, "KOOKAI_DSH_COMPACTION_THRESHOLD_RATIO")
+    if compaction_threshold is not None:
+        compaction_config["thresholdRatio"] = compaction_threshold
+    compaction_headroom = _optional_int_env(source_env, "KOOKAI_DSH_COMPACTION_HEADROOM_TOKENS")
+    if compaction_headroom is not None:
+        compaction_config["headroomTokens"] = compaction_headroom
+    compaction_retain = _optional_float_env(source_env, "KOOKAI_DSH_COMPACTION_RETAIN_RATIO")
+    if compaction_retain is not None:
+        compaction_config["retainRatio"] = compaction_retain
+    compaction_max_tokens = _optional_int_env(source_env, "KOOKAI_DSH_COMPACTION_MAX_TOKENS")
+    if compaction_max_tokens is not None:
+        compaction_config["maxTokens"] = compaction_max_tokens
+    compaction_retries = _optional_int_env(source_env, "KOOKAI_DSH_COMPACTION_MAX_RETRIES", allow_zero=True)
+    if compaction_retries is not None:
+        compaction_config["compactionRetries"] = compaction_retries
+        compaction_config["maxOverflowRetries"] = compaction_retries
+    if compaction_config:
+        patch_entries.append({"id": "compaction-basic", "config": compaction_config})
+
+    pruner_config: dict[str, Any] = {}
+    prune_threshold = _optional_int_env(source_env, "KOOKAI_DSH_TOOL_PRUNE_THRESHOLD_CHARS")
+    if prune_threshold is not None:
+        pruner_config["thresholdChars"] = prune_threshold
+    prune_head = _optional_int_env(source_env, "KOOKAI_DSH_TOOL_PRUNE_HEAD_CHARS")
+    if prune_head is not None:
+        pruner_config["headChars"] = prune_head
+    prune_tail = _optional_int_env(source_env, "KOOKAI_DSH_TOOL_PRUNE_TAIL_CHARS")
+    if prune_tail is not None:
+        pruner_config["tailChars"] = prune_tail
+    if pruner_config:
+        patch_entries.append({"id": "tool-result-pruner", "config": pruner_config})
+
+    return patch_entries
 
 
 @contextmanager

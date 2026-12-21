@@ -19,23 +19,45 @@ from typing import Optional
 
 _cache_lock = threading.Lock()
 _cache = {}
+_UNSET = object()
 
 
 class LocalRequestCancelled(Exception):
     pass
 
 
-def base_url():
-    url = os.environ.get("KOOKAI_LOCAL_LLM_URL", "http://127.0.0.1:52415/v1").rstrip("/")
+def normalize_base_url(raw_url: str) -> str:
+    url = str(raw_url or "").strip().rstrip("/")
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError("KOOKAI_LOCAL_LLM_URL must be an http(s) API URL without credentials or query parameters")
     return url if parsed.path.endswith("/v1") else url + "/v1"
 
 
-def _request(path, payload=None, cancel_event=None):
-    """Yield decoded SSE events or one JSON response; close on cancellation."""
-    url = urllib.parse.urlsplit(base_url())
+def _env_local_base_url() -> str:
+    return normalize_base_url(os.environ.get("KOOKAI_LOCAL_LLM_URL", "http://127.0.0.1:52415/v1"))
+
+
+def base_url():
+    return _env_local_base_url()
+
+
+def clear_discovery_cache() -> None:
+    with _cache_lock:
+        _cache.clear()
+
+
+def _request(path, payload=None, cancel_event=None, *, base_url=None, api_key=_UNSET):
+    """Yield decoded SSE events or one JSON response; close on cancellation.
+
+    ``base_url``/``api_key`` select a non-default local endpoint (the DGX 1214
+    tunnel); when omitted the KOOKAI_LOCAL_LLM_* environment values are used,
+    preserving the primary endpoint's behavior.
+    """
+    resolved_base_url = (
+        normalize_base_url(base_url) if base_url is not None else _env_local_base_url()
+    )
+    url = urllib.parse.urlsplit(resolved_base_url)
     cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     conn = cls(url.hostname, url.port, timeout=5)
     finished = threading.Event()
@@ -63,7 +85,10 @@ def _request(path, payload=None, cancel_event=None):
             watcher = threading.Thread(target=watch_cancel, daemon=True)
             watcher.start()
         headers = {"Content-Type": "application/json"}
-        key = os.environ.get("KOOKAI_LOCAL_LLM_API_KEY", "").strip()
+        if api_key is _UNSET:
+            key = os.environ.get("KOOKAI_LOCAL_LLM_API_KEY", "").strip()
+        else:
+            key = str(api_key or "").strip()
         if key:
             headers["Authorization"] = "Bearer " + key
         request_path = path if path.startswith("/") else url.path + "/" + path
@@ -137,33 +162,66 @@ def model_id_suggests_vision(raw_id: str) -> bool:
 def model_id_suggests_thinking(raw_id: str) -> bool:
     return bool(
         re.search(
-            r"(?:^|[-_/:\.])(deepseek-v4|deepseek-r1|deepseek-reasoner|qwq)(?:$|[-_/:\.\d])",
+            r"(?:^|[-_/:\.])(deepseek-v4|deepseek-r1|deepseek-reasoner|qwq|qwen4)(?:$|[-_/:\.\d])",
             (raw_id or "").lower(),
         )
     )
 
 
-def _detect_local_vision(raw_id: str, entry_caps, ollama_caps_set: set[str]) -> bool:
+def _detect_local_vision(
+    raw_id: str,
+    entry_caps,
+    ollama_caps_set: set[str],
+    entry: Optional[dict] = None,
+    llamacpp_props: Optional[dict] = None,
+) -> bool:
     override = resolve_local_vision_override()
     if override is not None:
         return override
     normalized_entry_caps = {str(c).strip().lower() for c in (entry_caps or []) if isinstance(c, str)}
     if "vision" in normalized_entry_caps or "image" in normalized_entry_caps:
         return True
+    if isinstance(entry, dict):
+        arch = entry.get("architecture")
+        input_modalities = arch.get("input_modalities") if isinstance(arch, dict) else None
+        if isinstance(input_modalities, list):
+            normalized_modalities = {
+                str(m).strip().lower() for m in input_modalities if isinstance(m, str)
+            }
+            if "vision" in normalized_modalities or "image" in normalized_modalities:
+                return True
+    if isinstance(llamacpp_props, dict):
+        modalities = llamacpp_props.get("modalities")
+        if isinstance(modalities, dict) and modalities.get("vision") is True:
+            return True
     normalized_ollama_caps = {str(c).strip().lower() for c in (ollama_caps_set or set()) if isinstance(c, str)}
     if "vision" in normalized_ollama_caps:
         return True
     return model_id_suggests_vision(raw_id)
 
 
-def _detect_local_thinking(raw_id: str, entry: dict, entry_caps, ollama_caps_set: set[str]) -> bool:
+def _detect_local_thinking(
+    raw_id: str,
+    entry: dict,
+    entry_caps,
+    ollama_caps_set: set[str],
+    llamacpp_props: Optional[dict] = None,
+) -> bool:
     override = resolve_local_thinking_override()
     if override is not None:
         return override
     if entry.get("owned_by") == "exo" and "thinking_toggle" in (entry_caps or []):
         return True
+    if entry.get("owned_by") == "llamacpp" and isinstance(llamacpp_props, dict):
+        chat_template_caps = llamacpp_props.get("chat_template_caps")
+        if isinstance(chat_template_caps, dict) and chat_template_caps.get("supports_reasoning_effort") is True:
+            return True
     if "thinking" in (ollama_caps_set or set()):
         return True
+    if isinstance(entry, dict):
+        reasoning = entry.get("reasoning")
+        if isinstance(reasoning, dict) and isinstance(reasoning.get("supported_efforts"), list) and reasoning.get("supported_efforts"):
+            return True
     return model_id_suggests_thinking(raw_id)
 
 
@@ -192,10 +250,26 @@ def _local_model_description():
     return "Local LLM chat • running server • no workspace tools"
 
 
-def discover_local_models(force=False):
-    url = base_url()
+def discover_local_models(force=False, *, base_url=None, api_key=_UNSET, endpoint="primary"):
+    """Discover running local models for one endpoint.
+
+    ``endpoint`` tags each model with a non-secret ``local_endpoint`` value so
+    chat routing can pick the right base URL/key. Primary callers keep the
+    environment-driven ``KOOKAI_LOCAL_LLM_*`` behavior and call ``_request``
+    with no extra keyword arguments; non-default endpoints (the DGX 1214
+    tunnel) pass an explicit URL and key.
+    """
+    explicit_endpoint = base_url is not None or api_key is not _UNSET
+    url = normalize_base_url(base_url) if base_url is not None else _env_local_base_url()
+    cache_key = (endpoint, url)
+
+    def request_endpoint(path):
+        if explicit_endpoint:
+            return _request(path, base_url=url, api_key=api_key)
+        return _request(path)
+
     with _cache_lock:
-        cached = _cache.get(url)
+        cached = _cache.get(cache_key)
         if not force and cached and time.monotonic() - cached[0] < 10:
             result = copy.deepcopy(cached[1])
             desc = _local_model_description()
@@ -204,12 +278,12 @@ def discover_local_models(force=False):
             return result
         models = []
         try:
-            payload = next(_request("models"))
+            payload = next(request_endpoint("models"))
             entries = payload.get("data", []) if isinstance(payload, dict) else payload
             if not isinstance(entries, list):
                 raise ValueError("Invalid local model list")
             if any(m.get("owned_by") == "exo" for m in entries if isinstance(m, dict)):
-                state = next(_request("/state"))
+                state = next(request_endpoint("/state"))
                 running = set()
                 instances = state.get("instances", {}) if isinstance(state, dict) else {}
                 if not isinstance(instances, dict):
@@ -227,7 +301,7 @@ def discover_local_models(force=False):
             ollama_caps = {}
             if any(m.get("owned_by") == "library" for m in entries if isinstance(m, dict)):
                 try:
-                    tags_payload = next(_request("/api/tags"))
+                    tags_payload = next(request_endpoint("/api/tags"))
                     tag_models = tags_payload.get("models", []) if isinstance(tags_payload, dict) else []
                     if isinstance(tag_models, list):
                         for tag_entry in tag_models:
@@ -242,6 +316,14 @@ def discover_local_models(force=False):
                                     ollama_caps[key] = caps_set
                 except (OSError, ValueError, RuntimeError, http.client.HTTPException, StopIteration):
                     pass
+            llamacpp_props = {}
+            if any(m.get("owned_by") == "llamacpp" for m in entries if isinstance(m, dict)):
+                try:
+                    props_payload = next(request_endpoint("/props"))
+                    if isinstance(props_payload, dict):
+                        llamacpp_props = props_payload
+                except (OSError, ValueError, RuntimeError, http.client.HTTPException, StopIteration):
+                    pass
             seen = set()
             desc = _local_model_description()
             for entry in entries:
@@ -253,20 +335,27 @@ def discover_local_models(force=False):
                 seen.add(raw_id)
                 digest = hashlib.sha256(raw_id.encode()).hexdigest()[:12]
                 caps = entry.get("capabilities") or []
+                entry_llamacpp_props = llamacpp_props if entry.get("owned_by") == "llamacpp" else None
+                display_name = entry.get("name")
+                if raw_id.startswith("local:") and isinstance(display_name, str) and display_name.strip():
+                    model_label = display_name.strip()[:100] + " (Local)"
+                else:
+                    model_label = raw_id[:100] + " (Local)"
                 models.append({
                     "id": "local-" + digest,
-                    "label": (raw_id[:100] + " (Local)"),
+                    "label": model_label,
                     "description": desc,
                     "provider": "local", "cli_model": "local/" + raw_id,
                     "badge": "Local", "usage_bucket": "local", "enabled": True,
+                    "local_endpoint": endpoint,
                     "capabilities": {"effort": [], "speed": [],
-                                     "thinking": _detect_local_thinking(raw_id, entry, caps, ollama_caps.get(raw_id, set())),
+                                     "thinking": _detect_local_thinking(raw_id, entry, caps, ollama_caps.get(raw_id, set()), llamacpp_props=entry_llamacpp_props),
                                      "thinking_required": False,
-                                     "vision": _detect_local_vision(raw_id, caps, ollama_caps.get(raw_id, set()))},
+                                     "vision": _detect_local_vision(raw_id, caps, ollama_caps.get(raw_id, set()), entry=entry, llamacpp_props=entry_llamacpp_props)},
                 })
         except (OSError, ValueError, RuntimeError, http.client.HTTPException):
             models = []
-        _cache[url] = (time.monotonic(), models)
+        _cache[cache_key] = (time.monotonic(), models)
         result = copy.deepcopy(models)
         desc = _local_model_description()
         for model in result:
@@ -274,14 +363,19 @@ def discover_local_models(force=False):
         return result
 
 
-def complete_local(model, messages, *, thinking=False, progress_callback=None, cancel_event=None, max_tokens=4096):
+def complete_local(model, messages, *, thinking=False, progress_callback=None, cancel_event=None, max_tokens=4096, base_url=None, api_key=_UNSET):
     payload = {"model": model["cli_model"].removeprefix("local/"),
                "messages": messages, "stream": True, "max_tokens": max_tokens}
     if model["capabilities"]["thinking"]:
         payload["enable_thinking"] = thinking
+    explicit_endpoint = base_url is not None or api_key is not _UNSET
+    if explicit_endpoint:
+        events = _request("chat/completions", payload, cancel_event, base_url=base_url, api_key=api_key)
+    else:
+        events = _request("chat/completions", payload, cancel_event)
     parts = []
     finished = False
-    for event in _request("chat/completions", payload, cancel_event):
+    for event in events:
         if event.get("error"):
             raise RuntimeError("Local LLM generation failed; check the inference server")
         choices = event.get("choices") or []

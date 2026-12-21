@@ -1,25 +1,144 @@
 import os
 import sys
+import threading
 from pathlib import Path
+from typing import Optional
 from dependency_bootstrap import ensure_python_requirements, ensure_video_binaries_warning
 
 ensure_python_requirements(os.path.dirname(os.path.abspath(__file__)))
 ensure_video_binaries_warning()
 
+ENV_FILE_PATH = Path(__file__).parent / ".env"
+LOCAL_ENV_RELOAD_KEYS = (
+    "KOOKAI_LOCAL_LLM_URL",
+    "KOOKAI_LOCAL_LLM_API_KEY",
+    "KOOKAI_LOCAL_HARNESS",
+    "KOOKAI_LOCAL_VISION",
+    "KOOKAI_LOCAL_THINKING",
+    "KOOKAI_DSH_CONTEXT_WINDOW",
+    "KOOKAI_DSH_MAX_TOKENS",
+    "KOOKAI_DSH_DEFAULT_MAX_TOKENS",
+    "KOOKAI_DSH_TIMEOUT_MS",
+    "KOOKAI_DSH_STREAM_IDLE_TIMEOUT_MS",
+    "KOOKAI_DSH_CACHE_RETENTION",
+    "KOOKAI_DSH_RETRY_MAX_RETRIES",
+    "KOOKAI_DSH_THINKING_FORMAT",
+    "KOOKAI_DSH_REASONING_EFFORT",
+    "KOOKAI_DSH_MAX_REQUEST_IMAGE_BYTES",
+    "KOOKAI_DSH_MAX_REQUEST_IMAGES",
+    "KOOKAI_DSH_COMPACTION_THRESHOLD_RATIO",
+    "KOOKAI_DSH_COMPACTION_HEADROOM_TOKENS",
+    "KOOKAI_DSH_COMPACTION_RETAIN_RATIO",
+    "KOOKAI_DSH_COMPACTION_MAX_TOKENS",
+    "KOOKAI_DSH_COMPACTION_MAX_RETRIES",
+    "KOOKAI_DSH_TOOL_PRUNE_THRESHOLD_CHARS",
+    "KOOKAI_DSH_TOOL_PRUNE_HEAD_CHARS",
+    "KOOKAI_DSH_TOOL_PRUNE_TAIL_CHARS",
+)
+# Every DGX 1214 setting participates in .env hot reload, including any future
+# KOOKAI_DGX1214_* key (connection, DSH overrides, tunnel tuning).
+LOCAL_ENV_RELOAD_PREFIXES = ("KOOKAI_DGX1214_", "KOOKAI_VELTRAQWEN4_")
+
+
+def _is_local_env_reload_key(key: str) -> bool:
+    """Return True when a `.env` key belongs to either local model endpoint."""
+    return key in LOCAL_ENV_RELOAD_KEYS or key.startswith(LOCAL_ENV_RELOAD_PREFIXES)
+
+
+def _notify_dgx1214_env_changed() -> None:
+    """Best-effort refresh of the DGX 1214 manager after local env changes."""
+    try:
+        notify_dgx1214_env_changed()
+    except Exception as exc:
+        logging.debug("DGX 1214 env-change notification failed: %s", exc)
+
+
+_local_env_lock = threading.Lock()
+_local_env_file_mtime_ns: Optional[int] = None
+_local_env_file_keys: set[str] = set()
+
+
+def _parse_env_lines(text: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        if "=" in line and not line.strip().startswith("#"):
+            k, v = line.split("=", 1)
+            k_str, v_str = k.strip(), v.strip()
+            if k_str:
+                parsed[k_str] = v_str
+    return parsed
+
+
 def _load_env_file():
-    env_path = Path(__file__).parent / ".env"
-    if env_path.exists():
+    global _local_env_file_mtime_ns, _local_env_file_keys
+    if ENV_FILE_PATH.exists():
         try:
-            for line in env_path.read_text(encoding="utf-8").splitlines():
-                if "=" in line and not line.strip().startswith("#"):
-                    k, v = line.split("=", 1)
-                    k_str, v_str = k.strip(), v.strip()
-                    if k_str and not os.environ.get(k_str):
-                        os.environ[k_str] = v_str
+            stat = ENV_FILE_PATH.stat()
+            parsed = _parse_env_lines(ENV_FILE_PATH.read_text(encoding="utf-8"))
+            for k_str, v_str in parsed.items():
+                if not os.environ.get(k_str):
+                    os.environ[k_str] = v_str
+            _local_env_file_mtime_ns = stat.st_mtime_ns
+            _local_env_file_keys = {k for k in parsed if _is_local_env_reload_key(k)}
         except Exception:
             pass
 
 _load_env_file()
+
+
+def reload_local_env_if_changed(env_path: Optional[Path] = None, force: bool = False) -> bool:
+    """Hot-reload Local LLM `.env` settings when the file mtime changes."""
+    global _local_env_file_mtime_ns, _local_env_file_keys
+    target = env_path if env_path is not None else ENV_FILE_PATH
+    with _local_env_lock:
+        if not target.is_file():
+            return False
+        stat = target.stat()
+        mtime_ns = stat.st_mtime_ns
+        if not force and _local_env_file_mtime_ns == mtime_ns:
+            return False
+        parsed = _parse_env_lines(target.read_text(encoding="utf-8"))
+        parsed_local = {k: v for k, v in parsed.items() if _is_local_env_reload_key(k)}
+        for k, v in parsed_local.items():
+            os.environ[k] = v
+        for removed in (_local_env_file_keys - set(parsed_local.keys())):
+            os.environ.pop(removed, None)
+        _local_env_file_mtime_ns = mtime_ns
+        _local_env_file_keys = set(parsed_local.keys())
+        clear_local_discovery_cache()
+        _notify_dgx1214_env_changed()
+        return True
+
+
+def _persist_local_env_var(key: str, value: str, env_path: Optional[Path] = None) -> None:
+    """Update or insert a single Local LLM `.env` entry and refresh process state."""
+    global _local_env_file_mtime_ns
+    target = env_path if env_path is not None else ENV_FILE_PATH
+    with _local_env_lock:
+        lines: list[str] = []
+        if target.is_file():
+            lines = target.read_text(encoding="utf-8").splitlines()
+        new_lines: list[str] = []
+        replaced = False
+        for line in lines:
+            stripped = line.strip()
+            if "=" in line and not stripped.startswith("#"):
+                k, _ = line.split("=", 1)
+                if k.strip() == key:
+                    if not replaced:
+                        new_lines.append(f"{key}={value}")
+                        replaced = True
+                    continue
+            new_lines.append(line)
+        if not replaced:
+            new_lines.append(f"{key}={value}")
+        target.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        os.environ[key] = value
+        _local_env_file_mtime_ns = target.stat().st_mtime_ns
+        if _is_local_env_reload_key(key):
+            _local_env_file_keys.add(key)
+        clear_local_discovery_cache()
+        _notify_dgx1214_env_changed()
 
 from video_processor import is_video_source, process_video_source, is_url, extract_video_target, WATCH_HELP_RESPONSE
 
@@ -177,7 +296,14 @@ from model_catalog import (
     save_model_catalog,
 )
 from model_discovery import sync_model_catalog
-from local_backend import discover_local_models, complete_local, LocalRequestCancelled, base_url as local_llm_base_url
+from local_backend import (
+    LocalRequestCancelled,
+    base_url as local_llm_base_url,
+    clear_discovery_cache as clear_local_discovery_cache,
+    complete_local,
+    discover_local_models,
+    normalize_base_url as normalize_local_base_url,
+)
 from qwen_backend import (
     QWEN_CONVERSATION_PREFIX,
     build_qwen_command,
@@ -204,6 +330,19 @@ from dsh_backend import (
     parse_dsh_stream_json,
     resolve_dsh_executable,
     should_use_dsh_harness,
+)
+from dgx1214_backend import (
+    discover_models as discover_dgx1214_models,
+    dgx1214_connection,
+    dsh_env as dgx1214_dsh_env,
+    notify_env_changed as notify_dgx1214_env_changed,
+    start_manager as start_dgx1214_manager,
+)
+from veltraqwen4_backend import (
+    LOCAL_ENDPOINT_ID as VELTRAQWEN4_LOCAL_ENDPOINT_ID,
+    api_key as veltraqwen4_api_key,
+    base_url as veltraqwen4_base_url,
+    discover_models as discover_veltraqwen4_models,
 )
 from profile_manager import (
     create_profile,
@@ -318,7 +457,12 @@ def load_runtime_model_catalog() -> dict:
     )
     catalog = load_model_catalog(catalog_path)
     # Local inventory is host-specific and refreshed without persisting it.
-    local_models = discover_local_models()
+    reload_local_env_if_changed()
+    # Both local endpoints stay under provider "local" so existing clients and
+    # provider failover semantics keep working; local_endpoint picks the route.
+    local_models = list(discover_local_models() or ())
+    local_models.extend(discover_dgx1214_models() or ())
+    local_models.extend(discover_veltraqwen4_models() or ())
     catalog["models"] = [m for m in catalog["models"] if m["provider"] != "local"] + local_models
     configure_codex_catalog(catalog["models"])
     configure_claude_catalog(catalog["models"])
@@ -778,6 +922,13 @@ async def periodic_model_catalog_sync_loop(interval_seconds: int = 1800):
 
 @app.on_event("startup")
 async def startup_event():
+    # Start the DGX 1214 tunnel manager before catalog sync so its models can be
+    # discovered. Disabled DGX deployments are a no-op; startup must not fail.
+    try:
+        start_dgx1214_manager()
+    except Exception as exc:
+        logging.warning("DGX 1214 manager failed to start; continuing without it: %s", exc)
+
     # Auto-sync model catalog with newly discovered models from providers on boot
     try:
         await asyncio.shield(model_catalog_sync_task(force=True))
@@ -944,6 +1095,7 @@ async def get_cli_status(request: Request):
 @app.get("/api/local/status")
 async def get_local_connection_status(request: Request):
     verify_cli_admin(request)
+    reload_local_env_if_changed()
     try:
         return {"url": local_llm_base_url()}
     except ValueError as exc:
@@ -953,13 +1105,40 @@ async def get_local_connection_status(request: Request):
 @app.post("/api/local/connect")
 async def connect_local_llm(request: Request):
     verify_cli_admin(request)
+    reload_local_env_if_changed()
     try:
+        raw_body = await request.body()
+        if raw_body.strip():
+            try:
+                body = json.loads(raw_body)
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=400, detail="Invalid JSON request body")
+            if "url" in body and body["url"] is not None:
+                raw_url = body["url"]
+                if not isinstance(raw_url, str):
+                    raise HTTPException(status_code=400, detail="Local LLM URL must be a string")
+                if raw_url.strip():
+                    normalized = normalize_local_base_url(raw_url)
+                    _persist_local_env_var("KOOKAI_LOCAL_LLM_URL", normalized)
         resolve_claude_executable.cache_clear()
         resolve_qwen_executable.cache_clear()
         resolve_dsh_executable.cache_clear()
         url = local_llm_base_url()
         # Bypass discovery's cache so a newly started model appears immediately.
-        models = await asyncio.to_thread(discover_local_models, force=True)
+        # Aggregate both local endpoints (primary inference server + DGX 1214
+        # via SSH tunnel) for the status cards and the runtime catalog.
+        primary_models = await asyncio.to_thread(discover_local_models, force=True)
+        models = list(primary_models or ())
+        dgx_models = await asyncio.to_thread(
+            discover_dgx1214_models, force=True, wait_seconds=2.0
+        )
+        models.extend(dgx_models or ())
+        veltraqwen4_models = await asyncio.to_thread(
+            discover_veltraqwen4_models, force=True
+        )
+        models.extend(veltraqwen4_models or ())
         catalog = await asyncio.to_thread(load_runtime_model_catalog)
     except (ValueError, ModelCatalogError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2732,7 +2911,7 @@ def _parse_real_conversation_folder(
                         media_md = ""
                         if step_media:
                             media_md = (
-                                "\n".join([f"![Attached Image](file://{p})" for p in step_media])
+                                "\n".join([f"![Attached Image]({_to_local_file_uri(p)})" for p in step_media])
                                 + "\n\n"
                             )
 
@@ -4615,6 +4794,46 @@ def _combine_cli_errors(stderr_text: str, parsed_errors: list[str]) -> str:
     )
 
 
+LOCAL_ENDPOINT_DGX1214 = "dgx1214"
+LOCAL_ENDPOINT_VELTRAQWEN4 = VELTRAQWEN4_LOCAL_ENDPOINT_ID
+DGX1214_UNAVAILABLE_MESSAGE = (
+    "DGX 1214 local endpoint is unavailable; check the DGX model server and SSH tunnel."
+)
+VELTRAQWEN4_UNAVAILABLE_MESSAGE = (
+    "Veltra Qwen4 local endpoint is disabled or misconfigured; check "
+    "KOOKAI_VELTRAQWEN4_ENABLED and KOOKAI_VELTRAQWEN4_URL and start the Veltra server."
+)
+
+
+def local_model_endpoint(model: dict) -> str:
+    """Return the local endpoint id for a catalog model ("primary", "dgx1214" or "veltraqwen4")."""
+    return str((model or {}).get("local_endpoint") or "primary").strip().lower()
+
+
+def resolve_local_connection(model: dict) -> tuple[str, str]:
+    """Resolve the (base_url, api_key) pair for a local model's endpoint.
+
+    Models from the primary inference server use KOOKAI_LOCAL_LLM_*; DGX 1214
+    models are reachable only through the SSH tunnel owned by dgx1214_backend;
+    Veltra Qwen4 models use KOOKAI_VELTRAQWEN4_* (loopback OpenAI API).
+    """
+    endpoint = local_model_endpoint(model)
+    if endpoint == LOCAL_ENDPOINT_DGX1214:
+        conn = dgx1214_connection(wait_seconds=5.0)
+        if not conn:
+            raise RuntimeError(DGX1214_UNAVAILABLE_MESSAGE)
+        return conn
+    if endpoint == LOCAL_ENDPOINT_VELTRAQWEN4:
+        try:
+            return (veltraqwen4_base_url(), veltraqwen4_api_key())
+        except ValueError as exc:
+            raise RuntimeError(f"{VELTRAQWEN4_UNAVAILABLE_MESSAGE} ({exc})") from exc
+    return (
+        local_llm_base_url(),
+        os.environ.get("KOOKAI_LOCAL_LLM_API_KEY", "").strip(),
+    )
+
+
 def _run_local_harness_session(
     *,
     cli_id: str,
@@ -4705,8 +4924,7 @@ def run_qwen_local_cli(
     project_id = clean_project_name(workspace or "agy")
     cwd_path = resolve_project_directory(project_id)
     raw_model_id = model["cli_model"].removeprefix("local/")
-    url = local_llm_base_url()
-    api_key = os.environ.get("KOOKAI_LOCAL_LLM_API_KEY", "").strip()
+    url, api_key = resolve_local_connection(model)
     mapping_key = f"local:{project_id}:{conversation_id}"
     actual_cid = convo_id_mapping.get(mapping_key, conversation_id)
 
@@ -4805,8 +5023,8 @@ def run_dsh_local_cli(
     project_id = clean_project_name(workspace or "agy")
     cwd_path = resolve_project_directory(project_id)
     raw_model_id = model["cli_model"].removeprefix("local/")
-    url = local_llm_base_url()
-    api_key = os.environ.get("KOOKAI_LOCAL_LLM_API_KEY", "").strip()
+    url, api_key = resolve_local_connection(model)
+    endpoint = local_model_endpoint(model)
     mapping_key = f"local:{project_id}:{conversation_id}"
     actual_cid = convo_id_mapping.get(mapping_key, conversation_id)
 
@@ -4834,13 +5052,17 @@ def run_dsh_local_cli(
 
         dsh_path = resolve_dsh_executable()
         env = build_dsh_environment(url, raw_model_id, api_key=api_key)
+        # The DGX 1214 profile only changes DSH settings for its own endpoint;
+        # the primary endpoint keeps the ambient KOOKAI_DSH_* configuration.
+        settings_env = dgx1214_dsh_env(env) if endpoint == LOCAL_ENDPOINT_DGX1214 else env
         thinking_control = thinking if model.get("capabilities", {}).get("thinking") else None
         raw_vision = model.get("capabilities", {}).get("vision")
         vision_control = raw_vision if isinstance(raw_vision, bool) else None
         logging.info(
-            "Executing DeepSeek Harness CLI in %s for local model=%s target=%s resume=%s",
+            "Executing DeepSeek Harness CLI in %s for local model=%s endpoint=%s target=%s resume=%s",
             cwd_path,
             raw_model_id,
+            endpoint,
             target,
             bool(dsh_session_id(run_conversation_id)),
         )
@@ -4849,7 +5071,7 @@ def run_dsh_local_cli(
             raw_model_id,
             thinking=thinking_control,
             vision=vision_control,
-            env=env,
+            env=settings_env,
         ) as patch_path:
             media_dirs = [
                 os.path.dirname(os.path.abspath(p))
@@ -4920,8 +5142,7 @@ def run_claude_local_cli(
     project_id = clean_project_name(workspace or "agy")
     cwd_path = resolve_project_directory(project_id)
     raw_model_id = model["cli_model"].removeprefix("local/")
-    url = local_llm_base_url()
-    api_key = os.environ.get("KOOKAI_LOCAL_LLM_API_KEY", "").strip()
+    url, api_key = resolve_local_connection(model)
     mapping_key = f"local:{project_id}:{conversation_id}"
     actual_cid = convo_id_mapping.get(mapping_key, conversation_id)
 
@@ -5015,7 +5236,11 @@ def run_local_llm(message, model_name, conversation_id, workspace,
     model = resolve_catalog_model(load_runtime_model_catalog(), model_name)
     if not model or model["provider"] != "local":
         raise ValueError("Local model is unavailable. Start it in your inference server and refresh models.")
-    if should_use_claude_local_harness():
+    # Veltra Qwen4 is a direct OpenAI-compatible chat endpoint: bypass the
+    # workspace-tool harnesses (Qwen Code / DSH / Claude Code) so requests go
+    # straight to the Veltra server and do not depend on a CLI harness install.
+    use_local_harness = local_model_endpoint(model) != LOCAL_ENDPOINT_VELTRAQWEN4
+    if use_local_harness and should_use_claude_local_harness():
         return run_claude_local_cli(
             message,
             model,
@@ -5026,7 +5251,7 @@ def run_local_llm(message, model_name, conversation_id, workspace,
             progress_callback=progress_callback,
             cancel_event=cancel_event,
         )
-    if should_use_dsh_harness():
+    if use_local_harness and should_use_dsh_harness():
         return run_dsh_local_cli(
             message,
             model,
@@ -5038,7 +5263,7 @@ def run_local_llm(message, model_name, conversation_id, workspace,
             progress_callback=progress_callback,
             cancel_event=cancel_event,
         )
-    if should_use_qwen_harness():
+    if use_local_harness and should_use_qwen_harness():
         return run_qwen_local_cli(
             message,
             model,
@@ -5063,9 +5288,11 @@ def run_local_llm(message, model_name, conversation_id, workspace,
     messages.extend({"role": m["role"], "content": m["content"]}
                     for m in prior if m.get("role") in {"user", "assistant"})
     messages.append({"role": "user", "content": message})
+    url, api_key = resolve_local_connection(model)
     try:
         reply = complete_local(model, messages, thinking=thinking,
-                               progress_callback=progress_callback, cancel_event=cancel_event)
+                               progress_callback=progress_callback, cancel_event=cancel_event,
+                               base_url=url, api_key=api_key)
     except LocalRequestCancelled as exc:
         raise AgentCommandCancelled(str(exc)) from exc
     return reply, cid
@@ -5714,9 +5941,11 @@ def _load_conversation_details_sync(cid: str, token: Optional[str]) -> dict:
     pending_list = pending_media.get(actual_cid, [])
     for p in pending_list:
         token_part = f"token={token}&" if token else ""
+        filename = urllib.parse.quote(os.path.basename(p), safe="")
+        encoded_p = urllib.parse.quote(p, safe="")
         processed_messages.append({
             "role": "user",
-            "content": f"![Attached Image](/api/media?{token_part}path={urllib.parse.quote(p)})"
+            "content": f"![Attached Image](/api/media/{filename}?{token_part}path={encoded_p})"
         })
 
     # Include in-flight user message if this exact conversation is currently running/queued
@@ -5739,14 +5968,17 @@ def _load_conversation_details_sync(cid: str, token: Optional[str]) -> dict:
             model = matching_active["model"]
         if (not provider or provider == "agy") and matching_active.get("provider"):
             provider = matching_active["provider"]
-        inflight_msg = (matching_active.get("message") or "").strip()
-        if inflight_msg:
+        inflight_raw = (matching_active.get("user_visible_message") or matching_active.get("message") or "").strip()
+        inflight_text = (matching_active.get("message") or "").strip()
+        if inflight_raw:
+            inflight_content = rewrite_local_media_links(inflight_raw)
+            check_needle = inflight_text or inflight_content
             already_present = any(
-                m.get("role") == "user" and inflight_msg in (m.get("content") or "")
+                m.get("role") == "user" and check_needle in (m.get("content") or "")
                 for m in processed_messages[-2:]
             )
             if not already_present:
-                processed_messages.append({"role": "user", "content": inflight_msg})
+                processed_messages.append({"role": "user", "content": inflight_content})
 
     return {
         "messages": processed_messages,
@@ -5872,8 +6104,19 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
         )
     
     # Prepend any pending media files to the message
+    pending_keys = []
+    for key in (
+        actual_cid,
+        sanitize_conversation_id(actual_cid) if actual_cid else "",
+        conversation_id,
+        sanitize_conversation_id(conversation_id) if conversation_id else "",
+    ):
+        if key and key not in pending_keys:
+            pending_keys.append(key)
+    attached_media = []
     with pending_media_lock:
-        attached_media = pending_media.pop(actual_cid, [])
+        for key in pending_keys:
+            attached_media.extend(pending_media.pop(key, []))
     
     # Check for video sources (either /watch command, attached video files, or direct video URL)
     msg_strip = message.strip()
@@ -5903,13 +6146,13 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
     # Filter attached_media so only actual image files are treated as image attachments
     image_media = [
         p for p in attached_media
-        if os.path.splitext(p)[1].lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+        if os.path.splitext(p)[1].lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".heif"}
     ]
 
     if image_media:
         # Cap image markdown snippets to max 5 to prevent CLI prompt length overflow
         capped_images = image_media[:5]
-        media_md = "\n".join([f"![Attached Image](file:///{p.replace('\\', '/')})" for p in capped_images])
+        media_md = "\n".join([f"![Attached Image]({_to_local_file_uri(p)})" for p in capped_images])
         user_visible_message = media_md + "\n\n" + message
 
         if provider == "agy":
@@ -5928,6 +6171,12 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
                 message = user_visible_message
     else:
         user_visible_message = message
+
+    if task_id:
+        with chat_tasks_lock:
+            task_entry = chat_tasks.get(task_id)
+            if task_entry is not None:
+                task_entry["user_visible_message"] = user_visible_message
 
     def execute_selected(prompt: str):
         if cancel_event and cancel_event.is_set():
@@ -8050,29 +8299,49 @@ async def get_usage_limits(request: Request, profile_id: Optional[str] = None):
 
     return JSONResponse(content=result_data)
 
+def _strip_file_uri_prefix(path: str) -> str:
+    """Strip a ``file://`` URI prefix and Windows leading slash if present."""
+    value = (path or "").strip()
+    if value.startswith("file://"):
+        value = value[7:]
+        if os.name == "nt" and len(value) >= 3 and value.startswith("/") and value[1].isalpha() and value[2] == ":":
+            value = value[1:]
+    return value
+
+
+def _is_path_within_root(resolved_path: str, root: str) -> bool:
+    """Return True if ``resolved_path`` sits inside ``root`` (cross-drive safe)."""
+    try:
+        norm_path = os.path.normcase(resolved_path)
+        norm_root = os.path.normcase(os.path.realpath(os.path.abspath(root)))
+        return os.path.commonpath([norm_path, norm_root]) == norm_root
+    except ValueError:
+        return False
+
+
+def _to_local_file_uri(path: str) -> str:
+    """Convert a local filesystem path into a canonical ``file:///`` URI."""
+    return Path(os.path.abspath(path)).as_uri()
+
+
 def is_allowed_media_path(path: str) -> Optional[str]:
-    decoded_path = urllib.parse.unquote(path)
-    if decoded_path.startswith("file://"):
-        decoded_path = decoded_path[7:]
+    decoded_path = _strip_file_uri_prefix(urllib.parse.unquote(path))
+    if not decoded_path:
+        return None
     resolved_path = os.path.realpath(os.path.abspath(decoded_path))
     allowed_roots = [
         APP_DIR,
+        *ALL_ANTIGRAVITY_CLI_DIRS,
         ANTIGRAVITY_DATA_DIR,
         ANTIGRAVITY_CLI_DIR,
+        KOOKAI_CLI_DIR,
         *PROJECTS_ROOTS,
     ]
     # AiPassport artifacts are normally under the configured Desktop/project
     # roots. Keep media serving local and reject traversal/symlink escapes.
     if os.environ.get("AIPASS_ARTIFACT_DIR"):
         allowed_roots.append(os.environ["AIPASS_ARTIFACT_DIR"])
-    try:
-        is_allowed = any(
-            os.path.commonpath([resolved_path, os.path.realpath(os.path.abspath(root))])
-            == os.path.realpath(os.path.abspath(root))
-            for root in allowed_roots
-        )
-    except ValueError:
-        is_allowed = False
+    is_allowed = any(_is_path_within_root(resolved_path, root) for root in allowed_roots if root)
     if not is_allowed or not os.path.isfile(resolved_path):
         return None
     return resolved_path
@@ -8095,10 +8364,7 @@ def _local_media_url(destination: str) -> Optional[str]:
     if value.startswith("<") and value.endswith(">"):
         value = value[1:-1].strip()
 
-    if value.startswith("file://"):
-        value = value[7:]
-        if os.name == "nt" and len(value) >= 3 and value.startswith("/") and value[2] == ":":
-            value = value[1:]
+    value = _strip_file_uri_prefix(value)
 
     # Upgrade media links saved before the extension-preserving endpoint was
     # introduced. Keeping the filename in the URL path lets Android players
@@ -8112,7 +8378,8 @@ def _local_media_url(destination: str) -> Optional[str]:
         filename = urllib.parse.quote(os.path.basename(resolved), safe="")
         return f"/api/media/{filename}?{parsed.query}"
 
-    if not (os.path.isabs(value) or value.startswith("/")) or value.startswith("//"):
+    is_windows_abs = len(value) >= 3 and value[0].isalpha() and value[1] == ":" and value[2] in ("/", "\\")
+    if not (is_windows_abs or os.path.isabs(value) or value.startswith("/")) or value.startswith("//"):
         return None
 
     resolved = is_allowed_media_path(value)

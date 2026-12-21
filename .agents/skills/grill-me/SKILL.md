@@ -15,10 +15,10 @@ Use this skill when initiating new major features, architecture changes, or refa
 3. **UI/UX & Notification Alignment**: Verify real-time status dispatch and UI notification requirements.
 
 ## Protocol Steps
-1. **Check Existing Preferences**: Read [alignment_preferences.json](file:///root/Desktop/KookAI/alignment_preferences.json) in the project root to inspect active constraints.
+1. **Check Existing Preferences**: Read [alignment_preferences.json](../../../alignment_preferences.json) in the project root to inspect active constraints.
 2. **Conduct Grill-Me Interview**:
    - Present architectural trade-offs and design options clearly.
    - Resolve ambiguity before writing code.
 3. **Persist Alignment**:
-   - Save updated decisions to [alignment_preferences.json](file:///root/Desktop/KookAI/alignment_preferences.json).
+   - Save updated decisions to [alignment_preferences.json](../../../alignment_preferences.json).
    - Enforce updated constraints in `cli_manager.py` and `main.py`.

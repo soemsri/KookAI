@@ -89,6 +89,7 @@ class DshBackendUnitTests(unittest.TestCase):
                 "http://127.0.0.1:11434/v1",
                 "inkling-2-mini:latest",
                 thinking=thinking,
+                env={},
             ) as path:
                 patch_paths.append(path)
                 with open(path, encoding="utf-8") as stream:
@@ -228,6 +229,80 @@ class DshBackendUnitTests(unittest.TestCase):
             env={},
         )
         self.assertEqual(rows_off[2]["config"]["reasoningEffort"], "off")
+
+    def test_dsh_patch_document_chat_template_thinking_key_default_and_override(self):
+        def provider_for(env):
+            rows = dsh_backend.build_dsh_patch_document(
+                "http://192.168.1.200:8000/v1",
+                "DeepSeek-V4.1-Flash-1214",
+                thinking=True,
+                vision=True,
+                env=env,
+            )
+            by_id = {row["id"]: row for row in rows}
+            return by_id["llm-pi-ai"]["config"]["providers"][dsh_backend.DSH_LOCAL_PROVIDER_ID]
+
+        # Default: the key stays "thinking" so existing cluster behavior is unchanged.
+        default_provider = provider_for({})
+        self.assertEqual(
+            default_provider["compat"]["chatTemplateKwargs"],
+            {
+                "thinking": {"$var": "thinking.enabled"},
+                "reasoning_effort": {"$var": "thinking.effort", "omitWhenOff": True},
+            },
+        )
+        self.assertEqual(
+            list(default_provider["compat"]["chatTemplateKwargs"].keys()),
+            ["thinking", "reasoning_effort"],
+        )
+        # Unrelated env vars must not change the default key.
+        unrelated_provider = provider_for({"KOOKAI_DSH_CONTEXT_WINDOW": "1048576"})
+        self.assertEqual(
+            unrelated_provider["compat"]["chatTemplateKwargs"]["thinking"],
+            {"$var": "thinking.enabled"},
+        )
+
+        # Override: DGX 1214 server template wants `enable_thinking`; only the key changes.
+        override_provider = provider_for({"KOOKAI_DSH_CHAT_TEMPLATE_THINKING_KEY": "enable_thinking"})
+        self.assertEqual(
+            override_provider["compat"],
+            {
+                "supportsDeveloperRole": False,
+                "maxTokensField": "max_tokens",
+                "requiresReasoningContentOnAssistantMessages": True,
+                "thinkingFormat": "chat-template",
+                "chatTemplateKwargs": {
+                    "enable_thinking": {"$var": "thinking.enabled"},
+                    "reasoning_effort": {"$var": "thinking.effort", "omitWhenOff": True},
+                },
+            },
+        )
+        self.assertEqual(
+            list(override_provider["compat"]["chatTemplateKwargs"].keys()),
+            ["enable_thinking", "reasoning_effort"],
+        )
+        self.assertNotIn("thinking", override_provider["compat"]["chatTemplateKwargs"])
+        self.assertEqual(
+            override_provider["models"][0]["reasoningEfforts"],
+            default_provider["models"][0]["reasoningEfforts"],
+        )
+        self.assertEqual(
+            override_provider["models"][0]["reasoningEfforts"],
+            {"off": None, "low": "low", "medium": "medium", "high": "high"},
+        )
+
+        # Whitespace is stripped; blank/whitespace-only falls back to "thinking".
+        stripped_provider = provider_for({"KOOKAI_DSH_CHAT_TEMPLATE_THINKING_KEY": " enable_thinking "})
+        self.assertEqual(
+            list(stripped_provider["compat"]["chatTemplateKwargs"].keys()),
+            ["enable_thinking", "reasoning_effort"],
+        )
+        for blank in ("", "   "):
+            blank_provider = provider_for({"KOOKAI_DSH_CHAT_TEMPLATE_THINKING_KEY": blank})
+            self.assertEqual(
+                list(blank_provider["compat"]["chatTemplateKwargs"].keys()),
+                ["thinking", "reasoning_effort"],
+            )
 
     def test_build_dsh_environment_adds_no_proxy_and_preload_and_command_add_dirs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -617,6 +692,141 @@ class DshIntegrationAndRoutingTests(unittest.TestCase):
             res_conn = asyncio.run(main.connect_cli_account("dsh", req))
         self.assertEqual(res_conn.status_code, 200)
         login_mock.assert_called_once_with("dsh", main.APP_DIR)
+
+    def test_dsh_patch_document_magnitude_compat_and_compaction_env(self):
+        rows = dsh_backend.build_dsh_patch_document(
+            "http://127.0.0.1:10100/inference/v1",
+            "local:qwen4-35b-a3b-uncensored-q4_k_m:08246ba38eb5",
+            thinking=True,
+            env={
+                "KOOKAI_DSH_CONTEXT_WINDOW": "131072",
+                "KOOKAI_DSH_DEFAULT_MAX_TOKENS": "16384",
+                "KOOKAI_DSH_TIMEOUT_MS": "1800000",
+                "KOOKAI_DSH_CACHE_RETENTION": "long",
+                "KOOKAI_DSH_RETRY_MAX_RETRIES": "3",
+                "KOOKAI_DSH_COMPACTION_THRESHOLD_RATIO": "0.58",
+                "KOOKAI_DSH_COMPACTION_HEADROOM_TOKENS": "24576",
+                "KOOKAI_DSH_COMPACTION_RETAIN_RATIO": "0.25",
+                "KOOKAI_DSH_COMPACTION_MAX_TOKENS": "8192",
+                "KOOKAI_DSH_COMPACTION_MAX_RETRIES": "3",
+                "KOOKAI_DSH_TOOL_PRUNE_THRESHOLD_CHARS": "32768",
+                "KOOKAI_DSH_TOOL_PRUNE_HEAD_CHARS": "16384",
+                "KOOKAI_DSH_TOOL_PRUNE_TAIL_CHARS": "8192",
+            },
+        )
+        by_id = {row["id"]: row for row in rows}
+        provider = by_id["llm-pi-ai"]["config"]["providers"][dsh_backend.DSH_LOCAL_PROVIDER_ID]
+        self.assertEqual(provider["compat"]["supportsDeveloperRole"], False)
+        self.assertEqual(provider["compat"]["maxTokensField"], "max_tokens")
+        self.assertEqual(
+            provider["models"][0]["reasoningEfforts"],
+            {"off": "none", "low": "low", "medium": "high", "high": "high"},
+        )
+        self.assertEqual(
+            by_id["compaction-basic"]["config"],
+            {
+                "thresholdRatio": 0.58,
+                "headroomTokens": 24576,
+                "retainRatio": 0.25,
+                "maxTokens": 8192,
+                "compactionRetries": 3,
+                "maxOverflowRetries": 3,
+            },
+        )
+        self.assertEqual(
+            by_id["tool-result-pruner"]["config"],
+            {
+                "thresholdChars": 32768,
+                "headChars": 16384,
+                "tailChars": 8192,
+            },
+        )
+
+    def test_dsh_patch_document_llamacpp_qwen4_compat_and_efforts(self):
+        env = {
+            "KOOKAI_DSH_CONTEXT_WINDOW": "262144",
+            "KOOKAI_DSH_DEFAULT_MAX_TOKENS": "32768",
+            "KOOKAI_DSH_TIMEOUT_MS": "2400000",
+            "KOOKAI_DSH_STREAM_IDLE_TIMEOUT_MS": "1800000",
+            "KOOKAI_DSH_CACHE_RETENTION": "long",
+            "KOOKAI_DSH_RETRY_MAX_RETRIES": "4",
+            "KOOKAI_DSH_THINKING_FORMAT": "openai",
+            "KOOKAI_DSH_REASONING_EFFORT": "xhigh",
+            "KOOKAI_DSH_MAX_REQUEST_IMAGE_BYTES": "41943040",
+            "KOOKAI_DSH_MAX_REQUEST_IMAGES": "50",
+            "KOOKAI_DSH_COMPACTION_THRESHOLD_RATIO": "0.78",
+            "KOOKAI_DSH_COMPACTION_HEADROOM_TOKENS": "24576",
+            "KOOKAI_DSH_COMPACTION_RETAIN_RATIO": "0.25",
+            "KOOKAI_DSH_COMPACTION_MAX_TOKENS": "16384",
+            "KOOKAI_DSH_COMPACTION_MAX_RETRIES": "3",
+            "KOOKAI_DSH_TOOL_PRUNE_THRESHOLD_CHARS": "49152",
+            "KOOKAI_DSH_TOOL_PRUNE_HEAD_CHARS": "24576",
+            "KOOKAI_DSH_TOOL_PRUNE_TAIL_CHARS": "12288",
+        }
+        rows = dsh_backend.build_dsh_patch_document(
+            "http://192.168.1.193:8080/v1",
+            "Qwen4-35B-A3B-Uncensored",
+            thinking=True,
+            vision=True,
+            env=env,
+        )
+        by_id = {row["id"]: row for row in rows}
+        provider = by_id["llm-pi-ai"]["config"]["providers"][dsh_backend.DSH_LOCAL_PROVIDER_ID]
+        self.assertEqual(provider["defaultContextWindow"], 262144)
+        self.assertEqual(provider["defaultMaxTokens"], 32768)
+        self.assertEqual(provider["timeoutMs"], 2400000)
+        self.assertEqual(provider["streamIdleTimeoutMs"], 1800000)
+        self.assertEqual(provider["cacheRetention"], "long")
+        self.assertEqual(provider["maxRequestImageBytes"], 41943040)
+        self.assertEqual(provider["maxRequestImages"], 50)
+        self.assertEqual(provider["retryPolicy"], {"mode": "normal", "maxRetries": 4})
+        self.assertEqual(
+            provider["compat"],
+            {
+                "supportsStore": False,
+                "supportsDeveloperRole": False,
+                "maxTokensField": "max_tokens",
+                "supportsReasoningEffort": True,
+                "thinkingFormat": "openai",
+            },
+        )
+        model_entry = provider["models"][0]
+        self.assertEqual(model_entry["contextWindow"], 262144)
+        self.assertNotIn("maxTokens", model_entry)
+        self.assertEqual(model_entry["input"], ["text", "image"])
+        self.assertEqual(
+            model_entry["reasoningEfforts"],
+            {"off": "none", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"},
+        )
+        self.assertEqual(by_id["agent-default-model"]["config"]["reasoningEffort"], "xhigh")
+        self.assertEqual(
+            by_id["compaction-basic"]["config"],
+            {
+                "thresholdRatio": 0.78,
+                "headroomTokens": 24576,
+                "retainRatio": 0.25,
+                "maxTokens": 16384,
+                "compactionRetries": 3,
+                "maxOverflowRetries": 3,
+            },
+        )
+        self.assertEqual(
+            by_id["tool-result-pruner"]["config"],
+            {
+                "thresholdChars": 49152,
+                "headChars": 24576,
+                "tailChars": 12288,
+            },
+        )
+
+        rows_off = dsh_backend.build_dsh_patch_document(
+            "http://192.168.1.193:8080/v1",
+            "Qwen4-35B-A3B-Uncensored",
+            thinking=False,
+            vision=True,
+            env=env,
+        )
+        self.assertEqual(rows_off[2]["config"]["reasoningEffort"], "off")
 
 
 if __name__ == "__main__":
