@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { StyleSheet, Text, View, TextInput, TouchableOpacity, ScrollView, ActivityIndicator, Alert, KeyboardAvoidingView, Platform, StatusBar, Animated, useColorScheme, Modal, Vibration, Easing, Keyboard, Image, Linking, Switch, AppState } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
@@ -19,6 +19,13 @@ import {
   readCachedModelCatalog,
   writeCachedModelCatalog,
 } from '../utils/modelCatalog';
+import {
+  ModelUsage,
+  orderModelsByUsage,
+  parseModelUsage,
+  recordModelSelection,
+  serializeModelUsage,
+} from '../utils/modelOrdering';
 import Svg, { Circle } from 'react-native-svg';
 import * as DocumentPicker from 'expo-document-picker';
 import { useEvent, useEventListener } from 'expo';
@@ -505,6 +512,7 @@ const PREFERENCE_KEYS = {
   claudeThinking: 'settings_claude_thinking',
   convoId: 'last_selected_convo_id',
   project: 'last_selected_project',
+  modelUsage: 'settings_model_usage',
 };
 
 const slashCommands: PromptSuggestion[] = [
@@ -1279,6 +1287,7 @@ const [conversations, setConversations] = useState<Conversation[]>([]);
 
 // Model, Target & Project Pickers
 const [modelsList, setModelsList] = useState<ModelOption[]>(FALLBACK_MODELS);
+const [modelUsage, setModelUsage] = useState<ModelUsage>({});
 const [modelCatalogVersion, setModelCatalogVersion] = useState('built-in');
 const [selectedModel, setSelectedModel] = useState("Gemini 4 Argon (High)");
 const [selectedCodexEffort, setSelectedCodexEffort] = useState<CodexEffort>("Medium");
@@ -1401,6 +1410,7 @@ const [isRecordingAudio, setIsRecordingAudio] = useState(false);
   const convoViewSeqRef = useRef(0);
   const savedConvoIdRef = useRef<string | null>(null);
   const selectedModelRef = useRef<string>(selectedModel);
+  const modelUsageRef = useRef<ModelUsage>({});
   const pendingSavedModelRef = useRef<string | null>(null);
 
   // Sidebar expand/collapse state & animation
@@ -1410,6 +1420,10 @@ const [isRecordingAudio, setIsRecordingAudio] = useState(false);
   const backdropOpacity = useRef(new Animated.Value(0)).current;
   const effectiveScheme = selectedThemeMode === 'system' ? scheme : selectedThemeMode;
   const theme = effectiveScheme === 'light' ? colors.light : colors.dark;
+  const orderedModelsList = useMemo(
+    () => orderModelsByUsage(modelsList, modelUsage),
+    [modelsList, modelUsage],
+  );
   const isDark = effectiveScheme === 'dark';
   const connectionStatusColor = isConnected ? theme.statusGreen : theme.statusRed;
 
@@ -1518,7 +1532,20 @@ const setQueuedPromptList = (nextQueue: QueuedPrompt[]) => {
   setQueuedPrompts(nextQueue);
 };
 
-const applySelectedModel = (modelName: string) => {
+const persistModelUsage = (nextUsage: ModelUsage) => {
+  modelUsageRef.current = nextUsage;
+  setModelUsage(nextUsage);
+  SecureStore.setItemAsync(PREFERENCE_KEYS.modelUsage, serializeModelUsage(nextUsage)).catch((err) => {
+    console.error("Error saving model usage preference:", err);
+  });
+};
+
+const recordModelUsage = (modelName: string) => {
+  if (!modelName) return;
+  persistModelUsage(recordModelSelection(modelUsageRef.current, modelName));
+};
+
+const applySelectedModel = (modelName: string, options?: { recordUsage?: boolean }) => {
   const nextModel = getModelOption(modelName);
   if (!nextModel) return;
   const currentProvider = getModelOption(selectedModel)?.provider || 'agy';
@@ -1549,6 +1576,9 @@ const applySelectedModel = (modelName: string) => {
   pendingSavedModelRef.current = null;
   selectedModelRef.current = modelName;
   setSelectedModel(modelName);
+  if (options?.recordUsage) {
+    recordModelUsage(modelName);
+  }
   SecureStore.setItemAsync(PREFERENCE_KEYS.model, modelName).catch((err) => {
     console.error("Error saving selected model preference:", err);
   });
@@ -1651,6 +1681,7 @@ useEffect(() => {
         savedClaudeThinking,
         savedConvoId,
         savedProject,
+        savedModelUsage,
       ] = await Promise.all([
         SecureStore.getItemAsync(PREFERENCE_KEYS.model),
         SecureStore.getItemAsync(PREFERENCE_KEYS.target),
@@ -1663,6 +1694,7 @@ useEffect(() => {
         SecureStore.getItemAsync(PREFERENCE_KEYS.claudeThinking),
         SecureStore.getItemAsync(PREFERENCE_KEYS.convoId),
         SecureStore.getItemAsync(PREFERENCE_KEYS.project),
+        SecureStore.getItemAsync(PREFERENCE_KEYS.modelUsage),
       ]);
 
       if (savedProject) {
@@ -1690,6 +1722,15 @@ useEffect(() => {
         selectedModelRef.current = effectiveModel;
         setSelectedModel(effectiveModel);
         setDraftSettingsModel(effectiveModel);
+      }
+      const parsedModelUsage = parseModelUsage(savedModelUsage);
+      const restoredModelUsage = Object.keys(parsedModelUsage).length === 0 && savedModel
+        ? recordModelSelection(parsedModelUsage, savedModel)
+        : parsedModelUsage;
+      modelUsageRef.current = restoredModelUsage;
+      setModelUsage(restoredModelUsage);
+      if (restoredModelUsage !== parsedModelUsage) {
+        SecureStore.setItemAsync(PREFERENCE_KEYS.modelUsage, serializeModelUsage(restoredModelUsage)).catch(() => {});
       }
       if (
         savedCodexEffort
@@ -2010,7 +2051,7 @@ setIsSettingsModalOpen(true);
 };
 
 const saveSettings = async () => {
-applySelectedModel(draftSettingsModel);
+applySelectedModel(draftSettingsModel, { recordUsage: draftSettingsModel !== selectedModelRef.current });
 const draftModelOption = getModelOption(draftSettingsModel);
 const nextEffort = draftModelOption?.supportsUltra || draftSettingsCodexEffort !== 'Ultra'
   ? draftSettingsCodexEffort
@@ -5039,7 +5080,7 @@ setQueuedPromptList(nextQueue);
               </TouchableOpacity>
             </View>
             <ScrollView style={styles.bottomSheetList}>
-              {modelsList.map((model) => {
+              {orderedModelsList.map((model) => {
                 const badge = getBadgeStyles(model.value, isDark);
                 const isActive = selectedModel === model.value;
                 return (
@@ -5047,7 +5088,7 @@ setQueuedPromptList(nextQueue);
                     key={model.value}
                     style={[styles.modalItem, isActive && { backgroundColor: theme.bgActive }]}
                     onPress={() => {
-                      applySelectedModel(model.value);
+                      applySelectedModel(model.value, { recordUsage: true });
                       setIsModelModalOpen(false);
                     }}
                   >
@@ -5493,7 +5534,7 @@ setQueuedPromptList(nextQueue);
                 </View>
 
                 <Text style={[styles.settingsGroupTitle, { color: theme.textSecondary }]}>Default AI Model</Text>
-                {modelsList.map((model) => {
+                {orderedModelsList.map((model) => {
                   const badge = getBadgeStyles(model.value, isDark);
                   const isActive = draftSettingsModel === model.value;
                   return (
