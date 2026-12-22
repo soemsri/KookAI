@@ -762,6 +762,34 @@ body {
   margin-bottom: 12px;
 }
 
+.message-metrics-footer {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.message-metrics-speed {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.message-metrics-sep {
+  color: var(--text-muted);
+}
+
 /* Prompt Card at bottom (centered) */
 .prompt-section {
   display: flex;

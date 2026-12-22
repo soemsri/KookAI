@@ -301,9 +301,16 @@ from local_backend import (
     LocalRequestCancelled,
     base_url as local_llm_base_url,
     clear_discovery_cache as clear_local_discovery_cache,
+    clear_last_local_metrics,
     complete_local,
     discover_local_models,
+    get_last_local_metrics,
     normalize_base_url as normalize_local_base_url,
+)
+from response_metrics import (
+    build_response_metrics,
+    extract_usage_token_counts,
+    normalize_response_metrics,
 )
 from qwen_backend import (
     QWEN_CONVERSATION_PREFIX,
@@ -1555,6 +1562,17 @@ def _save_canonical_conversation_records(records: dict):
     os.replace(temp_path, CANONICAL_CONVERSATIONS_FILE)
 
 
+def _build_persisted_message_entry(
+    role: str, content: str, metrics: Optional[dict] = None
+) -> dict:
+    entry: dict[str, Any] = {"role": role, "content": content}
+    if role == "assistant":
+        norm_metrics = normalize_response_metrics(metrics)
+        if norm_metrics:
+            entry["metrics"] = norm_metrics
+    return entry
+
+
 def persist_canonical_conversation(
     conversation_id: str,
     project: str,
@@ -1570,7 +1588,11 @@ def persist_canonical_conversation(
         return
 
     normalized_messages = [
-        {"role": message.get("role"), "content": message.get("content", "")}
+        _build_persisted_message_entry(
+            message.get("role"),
+            message.get("content", ""),
+            message.get("metrics"),
+        )
         for message in messages
         if isinstance(message, dict) and message.get("role") in {"user", "assistant"}
     ]
@@ -1723,6 +1745,158 @@ chat_task_active_procs_lock = threading.Lock()
 current_task_id_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "current_task_id_var", default=None
 )
+current_turn_metrics_var: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "current_turn_metrics_var", default=None
+)
+
+
+def clear_turn_metrics() -> None:
+    current_turn_metrics_var.set(None)
+
+
+def record_turn_metrics(metrics: Optional[dict]) -> None:
+    current_turn_metrics_var.set(normalize_response_metrics(metrics))
+
+
+def get_recorded_turn_metrics() -> Optional[dict]:
+    return normalize_response_metrics(current_turn_metrics_var.get())
+
+
+def _build_cli_turn_metrics(
+    usage: Any,
+    wall_duration_s: float,
+    *,
+    llm_duration_s: Optional[float] = None,
+) -> Optional[dict]:
+    if not isinstance(usage, dict):
+        return None
+    in_tok, out_tok = extract_usage_token_counts(usage)
+    if out_tok is None:
+        return None
+    api_ms = usage.get("duration_api_ms")
+    total_ms = usage.get("duration_ms")
+    eff_gen_s = llm_duration_s
+    if eff_gen_s is None or eff_gen_s <= 0:
+        if isinstance(api_ms, (int, float)) and not isinstance(api_ms, bool) and api_ms > 0:
+            eff_gen_s = float(api_ms) / 1000.0
+        elif isinstance(total_ms, (int, float)) and not isinstance(total_ms, bool) and total_ms > 0:
+            eff_gen_s = float(total_ms) / 1000.0
+        else:
+            eff_gen_s = wall_duration_s
+    eff_total_s = (
+        float(total_ms) / 1000.0
+        if isinstance(total_ms, (int, float)) and not isinstance(total_ms, bool) and total_ms > 0
+        else wall_duration_s
+    )
+    return build_response_metrics(
+        output_tokens=out_tok,
+        duration_s=eff_gen_s,
+        input_tokens=in_tok,
+        total_duration_s=eff_total_s,
+    )
+
+
+def _parse_iso_utc_epoch(value: Any) -> Optional[float]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _extract_latest_agy_turn_metrics(
+    cid: str,
+    min_wall_time: float,
+    wall_duration_s: float,
+) -> Optional[dict]:
+    """Read real PLANNER_RESPONSE token counts from an agy conversation transcript."""
+    if not cid or os.path.basename(cid) != cid or ".." in cid or "/" in cid or "\\" in cid:
+        return None
+    transcript_path = None
+    for base_dir in ALL_ANTIGRAVITY_CLI_DIRS:
+        folder = os.path.join(base_dir, "brain", cid)
+        if os.path.isdir(folder):
+            transcript_path = _resolve_transcript_path(folder)
+            if transcript_path:
+                break
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return None
+
+    steps: list[dict] = []
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="ignore") as tf:
+            for raw_line in tf:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    steps.append(obj)
+    except OSError:
+        return None
+
+    last_user_idx = -1
+    for idx in range(len(steps) - 1, -1, -1):
+        if steps[idx].get("type") == "USER_INPUT":
+            last_user_idx = idx
+            break
+    if last_user_idx < 0:
+        return None
+
+    user_ts = _parse_iso_utc_epoch(steps[last_user_idx].get("created_at"))
+    if user_ts is not None and min_wall_time > 0 and user_ts < (min_wall_time - 15.0):
+        return None
+
+    total_out = 0
+    total_in = 0
+    saw_in = False
+    tool_wait_s = 0.0
+    last_planner_ts: Optional[float] = None
+    in_tool_batch = False
+    last_tool_ts: Optional[float] = None
+
+    for step in steps[last_user_idx + 1 :]:
+        stype = step.get("type")
+        step_ts = _parse_iso_utc_epoch(step.get("created_at"))
+        if stype == "PLANNER_RESPONSE":
+            if in_tool_batch and last_planner_ts is not None and last_tool_ts is not None:
+                if last_tool_ts > last_planner_ts:
+                    tool_wait_s += last_tool_ts - last_planner_ts
+            in_tool_batch = False
+            last_tool_ts = None
+            last_planner_ts = step_ts
+            in_tok, out_tok = extract_usage_token_counts(step)
+            if out_tok is not None:
+                total_out += out_tok
+            if in_tok is not None:
+                total_in += in_tok
+                saw_in = True
+        elif stype == "GENERIC":
+            in_tool_batch = True
+            if step_ts is not None:
+                last_tool_ts = step_ts
+
+    if total_out <= 0:
+        return None
+
+    llm_dur_s = wall_duration_s
+    if 0.0 < tool_wait_s < (wall_duration_s - 0.1):
+        llm_dur_s = wall_duration_s - tool_wait_s
+
+    return build_response_metrics(
+        output_tokens=total_out,
+        duration_s=llm_dur_s,
+        input_tokens=total_in if saw_in else None,
+        total_duration_s=wall_duration_s,
+    )
 _claimed_agy_cids: set[str] = set()
 _claimed_agy_cids_lock = threading.Lock()
 
@@ -1921,6 +2095,7 @@ def persist_codex_exchange(
     speed: str,
     user_message: str,
     assistant_message: str,
+    metrics: Optional[dict] = None,
 ):
     if not conversation_id.startswith(CODEX_CONVERSATION_PREFIX):
         return
@@ -1934,7 +2109,7 @@ def persist_codex_exchange(
             messages = []
         messages.extend([
             {"role": "user", "content": user_message},
-            {"role": "assistant", "content": assistant_message},
+            _build_persisted_message_entry("assistant", assistant_message, metrics),
         ])
 
         clean_title = re.sub(r"!\[.*?\]\(.*?\)", "", user_message).strip()
@@ -2000,6 +2175,7 @@ def persist_claude_exchange(
     thinking: bool,
     user_message: str,
     assistant_message: str,
+    metrics: Optional[dict] = None,
 ):
     if not conversation_id.startswith(CLAUDE_CONVERSATION_PREFIX):
         return
@@ -2013,7 +2189,7 @@ def persist_claude_exchange(
             messages = []
         messages.extend([
             {"role": "user", "content": user_message},
-            {"role": "assistant", "content": assistant_message},
+            _build_persisted_message_entry("assistant", assistant_message, metrics),
         ])
 
         clean_title = re.sub(r"!\[.*?\]\(.*?\)", "", user_message).strip()
@@ -2077,6 +2253,7 @@ def persist_kimi_exchange(
     model: str,
     user_message: str,
     assistant_message: str,
+    metrics: Optional[dict] = None,
 ):
     if not conversation_id.startswith(KIMI_CONVERSATION_PREFIX):
         return
@@ -2090,7 +2267,7 @@ def persist_kimi_exchange(
             messages = []
         messages.extend([
             {"role": "user", "content": user_message},
-            {"role": "assistant", "content": assistant_message},
+            _build_persisted_message_entry("assistant", assistant_message, metrics),
         ])
 
         clean_title = re.sub(r"!\[.*?\]\(.*?\)", "", user_message).strip()
@@ -2154,6 +2331,7 @@ def persist_grok_exchange(
     effort: Optional[str],
     user_message: str,
     assistant_message: str,
+    metrics: Optional[dict] = None,
 ):
     if not conversation_id.startswith(GROK_CONVERSATION_PREFIX):
         return
@@ -2167,7 +2345,7 @@ def persist_grok_exchange(
             messages = []
         messages.extend([
             {"role": "user", "content": user_message},
-            {"role": "assistant", "content": assistant_message},
+            _build_persisted_message_entry("assistant", assistant_message, metrics),
         ])
 
         clean_title = re.sub(r"!\[.*?\]\(.*?\)", "", user_message).strip()
@@ -2235,6 +2413,7 @@ def persist_muse_exchange(
     effort: Optional[str],
     user_message: str,
     assistant_message: str,
+    metrics: Optional[dict] = None,
 ):
     if not conversation_id.startswith(MUSE_CONVERSATION_PREFIX):
         return
@@ -2248,7 +2427,7 @@ def persist_muse_exchange(
             messages = []
         messages.extend([
             {"role": "user", "content": user_message},
-            {"role": "assistant", "content": assistant_message},
+            _build_persisted_message_entry("assistant", assistant_message, metrics),
         ])
 
         clean_title = re.sub(r"!\[.*?\]\(.*?\)", "", user_message).strip()
@@ -2315,6 +2494,7 @@ def persist_deepseek_exchange(
     model: str,
     user_message: str,
     assistant_message: str,
+    metrics: Optional[dict] = None,
 ):
     if not conversation_id.startswith(DEEPSEEK_CONVERSATION_PREFIX):
         return
@@ -2328,7 +2508,7 @@ def persist_deepseek_exchange(
             messages = []
         messages.extend([
             {"role": "user", "content": user_message},
-            {"role": "assistant", "content": assistant_message},
+            _build_persisted_message_entry("assistant", assistant_message, metrics),
         ])
 
         clean_title = re.sub(r"!\[.*?\]\(.*?\)", "", user_message).strip()
@@ -2394,6 +2574,7 @@ def persist_zai_exchange(
     model: str,
     user_message: str,
     assistant_message: str,
+    metrics: Optional[dict] = None,
 ) -> None:
     if not conversation_id.startswith(ZAI_CONVERSATION_PREFIX):
         return
@@ -2406,7 +2587,7 @@ def persist_zai_exchange(
             messages = []
         messages.extend([
             {"role": "user", "content": user_message},
-            {"role": "assistant", "content": assistant_message},
+            _build_persisted_message_entry("assistant", assistant_message, metrics),
         ])
         clean_title = re.sub(r"!\[.*?\]\(.*?\)", "", user_message).strip()
         if not clean_title:
@@ -3668,7 +3849,9 @@ def run_agy_cli(
     
     extra_agy_kwargs = {"profile_id": profile_id} if profile_id else {}
     try:
+        agy_cmd_t0 = time.monotonic()
         result = run_agy_command(cmd, cwd_path, timeout=AGY_CLI_TIMEOUT, progress_callback=progress_callback, **extra_agy_kwargs)
+        agy_cmd_elapsed_s = max(0.0, time.monotonic() - agy_cmd_t0)
         
         # Check stderr and stdout; agy can report conversation failures with exit code 0.
         if result.returncode != 0 or is_recoverable_conversation_error(result):
@@ -3684,7 +3867,9 @@ def run_agy_cli(
                 if progress_callback:
                     progress_callback("progress", "Retrying after clearing conversation lock...")
                 try:
+                    agy_cmd_t0 = time.monotonic()
                     result = run_agy_command(cmd, cwd_path, timeout=AGY_CLI_TIMEOUT, progress_callback=progress_callback, **extra_agy_kwargs)
+                    agy_cmd_elapsed_s = max(0.0, time.monotonic() - agy_cmd_t0)
                 except subprocess.TimeoutExpired:
                     result = subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Error: timeout waiting for response")
 
@@ -3708,7 +3893,9 @@ def run_agy_cli(
                     logging.info(f"Executing fallback agy CLI in {cwd_path}: {' '.join(fallback_cmd)}")
                     if progress_callback:
                         progress_callback("progress", "Starting a fresh conversation after retry failed...")
+                    agy_cmd_t0 = time.monotonic()
                     result = run_agy_command(fallback_cmd, cwd_path, timeout=AGY_CLI_TIMEOUT, progress_callback=progress_callback, **extra_agy_kwargs)
+                    agy_cmd_elapsed_s = max(0.0, time.monotonic() - agy_cmd_t0)
                     use_continue = False # We've started a new conversation
         
         # Scan for new DB ID if we started a new conversation
@@ -3738,6 +3925,11 @@ def run_agy_cli(
                         pass
         
         if result.returncode == 0 and not is_recoverable_conversation_error(result):
+            record_turn_metrics(
+                _extract_latest_agy_turn_metrics(
+                    resolved_cid, agy_launch_wall_time, agy_cmd_elapsed_s
+                )
+            )
             return result.stdout.strip(), resolved_cid
         else:
             err_msg = command_output(result) or "Unknown error"
@@ -3762,7 +3954,10 @@ def run_agy_cli(
                     if token in ("--continue", "-c"):
                         continue
                     fallback_cmd.append(token)
+                fb_launch_wall = time.time()
+                fb_t0 = time.monotonic()
                 result = run_agy_command(fallback_cmd, cwd_path, timeout=AGY_CLI_TIMEOUT, progress_callback=progress_callback, **extra_agy_kwargs)
+                fb_elapsed_s = max(0.0, time.monotonic() - fb_t0)
                 if result.returncode == 0 and not is_recoverable_conversation_error(result):
                     after_dbs = get_existing_db_ids()
                     new_ids = after_dbs - before_dbs
@@ -3770,6 +3965,11 @@ def run_agy_cli(
                     convo_id_mapping[mapping_key] = resolved_cid
                     convo_id_mapping[conversation_id] = resolved_cid
                     convo_id_mapping[actual_cid] = resolved_cid
+                    record_turn_metrics(
+                        _extract_latest_agy_turn_metrics(
+                            resolved_cid, fb_launch_wall, fb_elapsed_s
+                        )
+                    )
                     return result.stdout.strip(), resolved_cid
             except Exception as fb_err:
                 logging.warning(f"Fresh session fallback after timeout failed: {fb_err}")
@@ -3810,11 +4010,33 @@ def run_codex_cli(
         )
 
     def execute(run_conversation_id: Optional[str]):
-        stream_result = {"session_id": None, "final_message": "", "errors": []}
+        stream_result = {
+            "session_id": None,
+            "final_message": "",
+            "errors": [],
+            "out_tokens": 0,
+            "in_tokens": 0,
+            "saw_in": False,
+        }
+        tool_timing = {"active_start": None, "tool_wait_s": 0.0}
 
         def capture_codex_line(source: str, line: str):
             if source != "stdout":
                 return
+            now_ts = time.monotonic()
+            try:
+                raw_ev = json.loads(line.strip())
+            except Exception:
+                raw_ev = None
+            if isinstance(raw_ev, dict):
+                ev_type = raw_ev.get("type")
+                item = raw_ev.get("item") if isinstance(raw_ev.get("item"), dict) else {}
+                if item.get("type") in {"command_execution", "mcp_tool_call", "web_search"}:
+                    if ev_type == "item.started" and tool_timing["active_start"] is None:
+                        tool_timing["active_start"] = now_ts
+                    elif ev_type == "item.completed" and tool_timing["active_start"] is not None:
+                        tool_timing["tool_wait_s"] += max(0.0, now_ts - tool_timing["active_start"])
+                        tool_timing["active_start"] = None
             parsed_line = parse_codex_jsonl(line)
             if parsed_line["session_id"]:
                 stream_result["session_id"] = parsed_line["session_id"]
@@ -3822,6 +4044,12 @@ def run_codex_cli(
                 stream_result["final_message"] = parsed_line["final_message"]
             if parsed_line["errors"]:
                 stream_result["errors"].extend(parsed_line["errors"])
+            line_usage = parsed_line.get("usage")
+            if isinstance(line_usage, dict) and line_usage.get("output_tokens"):
+                stream_result["out_tokens"] += line_usage["output_tokens"]
+                if line_usage.get("input_tokens") is not None:
+                    stream_result["in_tokens"] += line_usage["input_tokens"]
+                    stream_result["saw_in"] = True
 
         codex_path = resolve_codex_executable()
         cmd = build_codex_command(
@@ -3844,6 +4072,7 @@ def run_codex_cli(
             bool(codex_session_id(run_conversation_id)),
             profile_id,
         )
+        exec_t0 = time.monotonic()
         result = run_agent_command(
             cmd,
             cwd_path,
@@ -3854,11 +4083,25 @@ def run_codex_cli(
             stdin_text=message_with_context,
             profile_id=profile_id,
         )
+        wall_s = max(0.0, time.monotonic() - exec_t0)
         parsed = parse_codex_jsonl(result.stdout or "")
+        usage = parsed.get("usage")
+        if usage is None and stream_result["out_tokens"] > 0:
+            usage = {"output_tokens": stream_result["out_tokens"]}
+            if stream_result["saw_in"]:
+                usage["input_tokens"] = stream_result["in_tokens"]
+        llm_s = (
+            wall_s - tool_timing["tool_wait_s"]
+            if 0.0 < tool_timing["tool_wait_s"] < (wall_s - 0.02)
+            else wall_s
+        )
         return result, {
             "session_id": stream_result["session_id"] or parsed["session_id"],
             "final_message": stream_result["final_message"] or parsed["final_message"],
             "errors": stream_result["errors"] or parsed["errors"],
+            "usage": usage,
+            "wall_s": wall_s,
+            "llm_s": llm_s,
         }
 
     try:
@@ -3904,6 +4147,13 @@ def run_codex_cli(
             convo_id_mapping[mapping_key] = resolved_cid
 
         if result.returncode == 0 and parsed["final_message"]:
+            record_turn_metrics(
+                _build_cli_turn_metrics(
+                    parsed.get("usage"),
+                    parsed.get("wall_s", 0.0),
+                    llm_duration_s=parsed.get("llm_s"),
+                )
+            )
             return parsed["final_message"].strip(), resolved_cid
 
         error_message = combined_error or "Codex CLI did not return a final response."
@@ -3962,7 +4212,7 @@ def run_claude_cli(
     )
 
     def execute(run_conversation_id: Optional[str]):
-        stream_result = {"session_id": None, "final_message": "", "errors": []}
+        stream_result = {"session_id": None, "final_message": "", "errors": [], "usage": None}
 
         def capture_claude_line(source: str, line: str):
             if source != "stdout":
@@ -3976,6 +4226,8 @@ def run_claude_cli(
                 stream_result["errors"].extend(parsed_line["errors"])
             if parsed_line["rate_limits"]:
                 record_claude_rate_limits(profile_id, parsed_line["rate_limits"])
+            if parsed_line.get("usage"):
+                stream_result["usage"] = parsed_line["usage"]
 
         cmd = build_claude_command(
             claude_path=resolve_claude_executable(),
@@ -3995,6 +4247,7 @@ def run_claude_cli(
             bool(claude_session_id(run_conversation_id)),
             profile_id,
         )
+        exec_t0 = time.monotonic()
         result = run_agent_command(
             cmd,
             cwd_path,
@@ -4006,11 +4259,14 @@ def run_claude_cli(
             env=build_claude_environment(thinking),
             profile_id=profile_id,
         )
+        wall_s = max(0.0, time.monotonic() - exec_t0)
         parsed = parse_claude_stream_json(result.stdout or "")
         return result, {
             "session_id": stream_result["session_id"] or parsed["session_id"],
             "final_message": stream_result["final_message"] or parsed["final_message"],
             "errors": stream_result["errors"] or parsed["errors"],
+            "usage": parsed.get("usage") or stream_result["usage"],
+            "wall_s": wall_s,
         }
 
     try:
@@ -4055,6 +4311,9 @@ def run_claude_cli(
             convo_id_mapping[mapping_key] = resolved_cid
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
+            record_turn_metrics(
+                _build_cli_turn_metrics(parsed.get("usage"), parsed.get("wall_s", 0.0))
+            )
             return parsed["final_message"].strip(), resolved_cid
 
         error_message = combined_error or "Claude CLI did not return a final response."
@@ -4120,6 +4379,7 @@ def run_kimi_cli(
             target,
             bool(kimi_session_id(run_conversation_id)),
         )
+        exec_t0 = time.monotonic()
         result = run_agent_command(
             cmd,
             cwd_path,
@@ -4129,12 +4389,15 @@ def run_kimi_cli(
             raw_line_callback=capture_kimi_line,
             profile_id=profile_id,
         )
+        wall_s = max(0.0, time.monotonic() - exec_t0)
         parsed = parse_kimi_stream_json(result.stdout or "")
         streamed_message = "\n".join(stream_result["parts"])
         return result, {
             "session_id": stream_result["session_id"] or parsed["session_id"],
             "final_message": streamed_message or parsed["final_message"],
             "errors": stream_result["errors"] or parsed["errors"],
+            "usage": parsed.get("usage"),
+            "wall_s": wall_s,
         }
 
     try:
@@ -4182,6 +4445,9 @@ def run_kimi_cli(
             convo_id_mapping[mapping_key] = resolved_cid
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
+            record_turn_metrics(
+                _build_cli_turn_metrics(parsed.get("usage"), parsed.get("wall_s", 0.0))
+            )
             return parsed["final_message"].strip(), resolved_cid
 
         error_message = combined_error or "Kimi Code CLI did not return a final response."
@@ -4251,6 +4517,7 @@ def run_grok_cli(
             target,
             bool(grok_session_id(run_conversation_id)),
         )
+        exec_t0 = time.monotonic()
         result = run_agent_command(
             cmd,
             cwd_path,
@@ -4260,11 +4527,14 @@ def run_grok_cli(
             raw_line_callback=capture_grok_line,
             profile_id=profile_id,
         )
+        wall_s = max(0.0, time.monotonic() - exec_t0)
         parsed = parse_grok_streaming_json(result.stdout or "")
         return result, {
             "session_id": stream_result["session_id"] or parsed["session_id"],
             "final_message": "".join(stream_result["parts"]) or parsed["final_message"],
             "errors": stream_result["errors"] or parsed["errors"],
+            "usage": parsed.get("usage"),
+            "wall_s": wall_s,
         }
 
     try:
@@ -4312,6 +4582,9 @@ def run_grok_cli(
             convo_id_mapping[mapping_key] = resolved_cid
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
+            record_turn_metrics(
+                _build_cli_turn_metrics(parsed.get("usage"), parsed.get("wall_s", 0.0))
+            )
             return parsed["final_message"].strip(), resolved_cid
 
         error_message = combined_error or "Grok Build CLI did not return a final response."
@@ -4381,6 +4654,7 @@ def run_muse_cli(
             target,
             bool(muse_session_id(run_conversation_id)),
         )
+        exec_t0 = time.monotonic()
         result = run_agent_command(
             cmd,
             cwd_path,
@@ -4390,11 +4664,14 @@ def run_muse_cli(
             raw_line_callback=capture_muse_line,
             profile_id=profile_id,
         )
+        wall_s = max(0.0, time.monotonic() - exec_t0)
         parsed = parse_muse_streaming_json(result.stdout or "")
         return result, {
             "session_id": stream_result["session_id"] or parsed["session_id"],
             "final_message": "".join(stream_result["parts"]) or parsed["final_message"],
             "errors": stream_result["errors"] or parsed["errors"],
+            "usage": parsed.get("usage"),
+            "wall_s": wall_s,
         }
 
     try:
@@ -4442,6 +4719,9 @@ def run_muse_cli(
             convo_id_mapping[mapping_key] = resolved_cid
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
+            record_turn_metrics(
+                _build_cli_turn_metrics(parsed.get("usage"), parsed.get("wall_s", 0.0))
+            )
             return parsed["final_message"].strip(), resolved_cid
 
         error_message = combined_error or "Meta Muse Code CLI did not return a final response."
@@ -4508,6 +4788,7 @@ def run_deepseek_cli(
             target,
             bool(deepseek_session_id(run_conversation_id)),
         )
+        exec_t0 = time.monotonic()
         result = run_agent_command(
             cmd,
             cwd_path,
@@ -4517,11 +4798,14 @@ def run_deepseek_cli(
             raw_line_callback=capture_deepseek_line,
             profile_id=profile_id,
         )
+        wall_s = max(0.0, time.monotonic() - exec_t0)
         parsed = parse_deepseek_stream_json(result.stdout or "")
         return result, {
             "session_id": stream_result["session_id"] or parsed["session_id"],
             "final_message": "\n".join(stream_result["parts"]) if stream_result["parts"] else parsed["final_message"],
             "errors": stream_result["errors"] or parsed["errors"],
+            "usage": parsed.get("usage"),
+            "wall_s": wall_s,
         }
 
     try:
@@ -4569,6 +4853,9 @@ def run_deepseek_cli(
             convo_id_mapping[mapping_key] = resolved_cid
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
+            record_turn_metrics(
+                _build_cli_turn_metrics(parsed.get("usage"), parsed.get("wall_s", 0.0))
+            )
             return parsed["final_message"].strip(), resolved_cid
 
         error_message = combined_error or "DeepSeek Code CLI did not return a final response."
@@ -4626,6 +4913,7 @@ def run_zai_cli(
             "Executing Z.ai GLM through OpenCode in %s with model=%s resume=%s",
             cwd_path, model_ui_name, bool(zai_session_id(run_conversation_id)),
         )
+        exec_t0 = time.monotonic()
         result = run_agent_command(
             cmd, cwd_path, timeout=AGY_CLI_TIMEOUT,
             progress_callback=progress_callback,
@@ -4633,11 +4921,14 @@ def run_zai_cli(
             raw_line_callback=capture,
             profile_id=profile_id,
         )
+        wall_s = max(0.0, time.monotonic() - exec_t0)
         parsed = parse_zai_stream_json(result.stdout or "")
         return result, {
             "session_id": streamed["session_id"] or parsed["session_id"],
             "final_message": "".join(streamed["parts"]) or parsed["final_message"],
             "errors": streamed["errors"] or parsed["errors"],
+            "usage": parsed.get("usage"),
+            "wall_s": wall_s,
         }
 
     try:
@@ -4660,6 +4951,9 @@ def run_zai_cli(
         if resolved_cid != conversation_id:
             convo_id_mapping[mapping_key] = resolved_cid
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
+            record_turn_metrics(
+                _build_cli_turn_metrics(parsed.get("usage"), parsed.get("wall_s", 0.0))
+            )
             return parsed["final_message"].strip(), resolved_cid
         error_message = combined_error or "OpenCode did not return a Z.ai GLM response."
         return (
@@ -4894,6 +5188,13 @@ def _run_local_harness_session(
             convo_id_mapping[mapping_key] = resolved_cid
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
+            record_turn_metrics(
+                _build_cli_turn_metrics(
+                    parsed.get("usage"),
+                    parsed.get("wall_s", 0.0),
+                    llm_duration_s=parsed.get("llm_s"),
+                )
+            )
             return parsed["final_message"].strip(), resolved_cid
 
         error_message = combined_error or f"{cli_label} CLI did not return a final response."
@@ -4932,7 +5233,7 @@ def run_qwen_local_cli(
     actual_cid = convo_id_mapping.get(mapping_key, conversation_id)
 
     def execute(run_conversation_id: Optional[str], prompt_text: str):
-        stream_result = {"session_id": None, "final_message": "", "errors": []}
+        stream_result = {"session_id": None, "final_message": "", "errors": [], "usage": None}
         classify_progress = _make_throttled_progress_classifier(
             classify_qwen_progress_line,
             {"Qwen Code is thinking...", "Qwen Code is generating a response..."},
@@ -4948,6 +5249,8 @@ def run_qwen_local_cli(
                 stream_result["final_message"] = parsed_line["final_message"]
             if parsed_line["errors"]:
                 stream_result["errors"].extend(parsed_line["errors"])
+            if parsed_line.get("usage"):
+                stream_result["usage"] = parsed_line["usage"]
 
         cmd = build_qwen_command(
             resolve_qwen_executable(),
@@ -4966,6 +5269,7 @@ def run_qwen_local_cli(
             bool(qwen_session_id(run_conversation_id)),
         )
         thinking_control = thinking if model.get("capabilities", {}).get("thinking") else None
+        exec_t0 = time.monotonic()
         with qwen_generation_environment(env, cwd_path, raw_model_id, thinking_control) as scoped_env:
             result = run_agent_command(
                 cmd,
@@ -4978,11 +5282,14 @@ def run_qwen_local_cli(
                 env=scoped_env,
                 cancel_event=cancel_event,
             )
+        wall_s = max(0.0, time.monotonic() - exec_t0)
         parsed = parse_qwen_stream_json(result.stdout or "")
         return result, {
             "session_id": stream_result["session_id"] or parsed["session_id"],
             "final_message": parsed["final_message"] or stream_result["final_message"],
             "errors": parsed["errors"] or stream_result["errors"],
+            "usage": parsed.get("usage") or stream_result["usage"],
+            "wall_s": wall_s,
         }
 
     return _run_local_harness_session(
@@ -5032,7 +5339,15 @@ def run_dsh_local_cli(
     actual_cid = convo_id_mapping.get(mapping_key, conversation_id)
 
     def execute(run_conversation_id: Optional[str], prompt_text: str):
-        stream_result = {"session_id": None, "final_message": "", "errors": []}
+        stream_result = {
+            "session_id": None,
+            "final_message": "",
+            "errors": [],
+            "out_tokens": 0,
+            "in_tokens": 0,
+            "saw_in": False,
+        }
+        step_timing = {"step_t0": None, "llm_done": None, "llm_s": 0.0}
         classify_progress = _make_throttled_progress_classifier(
             classify_dsh_progress_line,
             {
@@ -5044,6 +5359,27 @@ def run_dsh_local_cli(
         def capture_dsh_line(source: str, line: str):
             if source != "stdout":
                 return
+            now_ts = time.monotonic()
+            try:
+                raw_ev = json.loads(line.strip())
+            except Exception:
+                raw_ev = None
+            if isinstance(raw_ev, dict):
+                ev_type = raw_ev.get("type")
+                phase = raw_ev.get("phase")
+                if ev_type == "status" and phase == "step_start":
+                    step_timing["step_t0"] = now_ts
+                    step_timing["llm_done"] = None
+                elif ev_type in {"thinking", "text"}:
+                    step_timing["llm_done"] = now_ts
+                elif ev_type == "tool_call" and step_timing["llm_done"] is None:
+                    step_timing["llm_done"] = now_ts
+                elif ev_type == "status" and phase == "step_end":
+                    if step_timing["step_t0"] is not None:
+                        end_ref = step_timing["llm_done"] if step_timing["llm_done"] is not None else now_ts
+                        step_timing["llm_s"] += max(0.0, end_ref - step_timing["step_t0"])
+                    step_timing["step_t0"] = None
+                    step_timing["llm_done"] = None
             parsed_line = parse_dsh_stream_json(line)
             if parsed_line["session_id"]:
                 stream_result["session_id"] = parsed_line["session_id"]
@@ -5052,6 +5388,12 @@ def run_dsh_local_cli(
             for err in parsed_line["errors"]:
                 if err not in stream_result["errors"]:
                     stream_result["errors"].append(err)
+            line_usage = parsed_line.get("usage")
+            if isinstance(line_usage, dict) and line_usage.get("output_tokens"):
+                stream_result["out_tokens"] += line_usage["output_tokens"]
+                if line_usage.get("input_tokens") is not None:
+                    stream_result["in_tokens"] += line_usage["input_tokens"]
+                    stream_result["saw_in"] = True
 
         dsh_path = resolve_dsh_executable()
         env = build_dsh_environment(url, raw_model_id, api_key=api_key)
@@ -5074,6 +5416,7 @@ def run_dsh_local_cli(
             target,
             bool(dsh_session_id(run_conversation_id)),
         )
+        exec_t0 = time.monotonic()
         with dsh_patch_file(
             url,
             raw_model_id,
@@ -5104,11 +5447,21 @@ def run_dsh_local_cli(
                 env=env,
                 cancel_event=cancel_event,
             )
+        wall_s = max(0.0, time.monotonic() - exec_t0)
         parsed = parse_dsh_stream_json(result.stdout or "")
+        usage = parsed.get("usage")
+        if usage is None and stream_result["out_tokens"] > 0:
+            usage = {"output_tokens": stream_result["out_tokens"]}
+            if stream_result["saw_in"]:
+                usage["input_tokens"] = stream_result["in_tokens"]
+        llm_s = step_timing["llm_s"] if step_timing["llm_s"] >= 0.005 else wall_s
         return result, {
             "session_id": stream_result["session_id"] or parsed["session_id"],
             "final_message": parsed["final_message"] or stream_result["final_message"],
             "errors": parsed["errors"] or stream_result["errors"],
+            "usage": usage,
+            "wall_s": wall_s,
+            "llm_s": llm_s,
         }
 
     return _run_local_harness_session(
@@ -5155,7 +5508,7 @@ def run_claude_local_cli(
     actual_cid = convo_id_mapping.get(mapping_key, conversation_id)
 
     def execute(run_conversation_id: Optional[str], prompt_text: str):
-        stream_result = {"session_id": None, "final_message": "", "errors": []}
+        stream_result = {"session_id": None, "final_message": "", "errors": [], "usage": None}
         classify_progress = _make_throttled_progress_classifier(
             classify_claude_progress_line,
             {"Claude is thinking..."},
@@ -5172,6 +5525,8 @@ def run_claude_local_cli(
             for err in parsed_line["errors"]:
                 if err not in stream_result["errors"]:
                     stream_result["errors"].append(err)
+            if parsed_line.get("usage"):
+                stream_result["usage"] = parsed_line["usage"]
 
         claude_path = resolve_claude_executable()
         cmd = build_local_claude_command(
@@ -5195,6 +5550,7 @@ def run_claude_local_cli(
             target,
             bool(local_claude_session_id(run_conversation_id)),
         )
+        exec_t0 = time.monotonic()
         result = run_agent_command(
             cmd,
             cwd_path,
@@ -5206,11 +5562,14 @@ def run_claude_local_cli(
             env=env,
             cancel_event=cancel_event,
         )
+        wall_s = max(0.0, time.monotonic() - exec_t0)
         parsed = parse_claude_stream_json(result.stdout or "")
         return result, {
             "session_id": stream_result["session_id"] or parsed["session_id"],
             "final_message": parsed["final_message"] or stream_result["final_message"],
             "errors": parsed["errors"] or stream_result["errors"],
+            "usage": parsed.get("usage") or stream_result["usage"],
+            "wall_s": wall_s,
         }
 
     return _run_local_harness_session(
@@ -5433,12 +5792,14 @@ def run_local_llm(message, model_name, conversation_id, workspace,
     messages.extend(history_messages)
     messages.append({"role": "user", "content": message})
     url, api_key = resolve_local_connection(model)
+    clear_last_local_metrics()
     try:
         reply = complete_local(model, messages, thinking=thinking,
                                progress_callback=progress_callback, cancel_event=cancel_event,
                                base_url=url, api_key=api_key)
     except LocalRequestCancelled as exc:
         raise AgentCommandCancelled(str(exc)) from exc
+    record_turn_metrics(get_last_local_metrics())
     return reply, cid
 
 
@@ -5606,6 +5967,7 @@ def run_selected_cli(
     # Primary attempt
     primary_failed = False
     primary_error_msg = ""
+    clear_turn_metrics()
     try:
         backend_kwargs = {"cancel_event": cancel_event} if selected_provider == "local" else {}
         if profile_id is not None:
@@ -5635,11 +5997,14 @@ def run_selected_cli(
         if not is_execution_failure(reply):
             return reply, resolved_cid
         else:
+            clear_turn_metrics()
             primary_failed = True
             primary_error_msg = reply
     except AgentCommandCancelled:
+        clear_turn_metrics()
         raise
     except Exception as exc:
+        clear_turn_metrics()
         if cancel_event and cancel_event.is_set():
             raise AgentCommandCancelled("Prompt execution was cancelled by user")
         primary_failed = True
@@ -5679,6 +6044,7 @@ def run_selected_cli(
                     f"⚠️ Provider '{selected_provider}' encountered an error. Automatically failing over to '{fallback_prov}' ({fallback_model})...",
                 )
 
+            clear_turn_metrics()
             try:
                 fb_reply, fb_cid = _invoke_provider_backend(
                     fallback_prov,
@@ -5701,10 +6067,13 @@ def run_selected_cli(
                     )
                     return notice + fb_reply, fb_cid
                 else:
+                    clear_turn_metrics()
                     logging.warning(f"Fallback provider '{fallback_prov}' also failed.")
             except AgentCommandCancelled:
+                clear_turn_metrics()
                 raise
             except Exception as fb_exc:
+                clear_turn_metrics()
                 if cancel_event and cancel_event.is_set():
                     raise AgentCommandCancelled("Prompt execution was cancelled by user")
                 logging.warning(
@@ -6075,10 +6444,15 @@ def _load_conversation_details_sync(cid: str, token: Optional[str]) -> dict:
         # replaying history. This keeps older AiPASS replies renderable after
         # a client reconnects or the conversation is reopened.
         content = rewrite_local_media_links(m["content"])
-        processed_messages.append({
+        msg_item: dict[str, Any] = {
             "role": m["role"],
-            "content": content
-        })
+            "content": content,
+        }
+        if m.get("role") == "assistant":
+            norm_metrics = normalize_response_metrics(m.get("metrics"))
+            if norm_metrics:
+                msg_item["metrics"] = norm_metrics
+        processed_messages.append(msg_item)
 
     # Add virtual messages for pending media that have been uploaded but not yet sent in a prompt
     actual_cid = _resolve_mapped_conversation_id(cid)
@@ -6148,7 +6522,38 @@ async def get_conversation_details(cid: str, request: Request):
     payload = await asyncio.to_thread(_load_conversation_details_sync, cid, token)
     return JSONResponse(content=payload)
 
+def _is_question_card_reply(text: Any) -> bool:
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped.startswith("{") or '"question"' not in stripped:
+        return False
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return False
+    return (
+        isinstance(parsed, dict)
+        and parsed.get("type") == "question"
+        and isinstance(parsed.get("question"), str)
+        and isinstance(parsed.get("options"), list)
+    )
+
+
 def build_chat_response(request: ChatRequest, progress_callback=None, cancel_event=None, task_id=None):
+    metrics_token = current_turn_metrics_var.set(None)
+    try:
+        return _build_chat_response_inner(
+            request,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+            task_id=task_id,
+        )
+    finally:
+        current_turn_metrics_var.reset(metrics_token)
+
+
+def _build_chat_response_inner(request: ChatRequest, progress_callback=None, cancel_event=None, task_id=None):
     if cancel_event is None and task_id:
         cancel_event = chat_task_cancel_events.get(task_id)
     if cancel_event is None and current_task_id_var.get():
@@ -6697,11 +7102,19 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
                 else:
                     in_memory_chats[resolved_cid] = existing_chats + in_memory_chats[resolved_cid]
 
+    turn_metrics = (
+        None
+        if (is_execution_failure(reply) or _is_question_card_reply(reply))
+        else get_recorded_turn_metrics()
+    )
+
     with in_memory_chats_lock:
         if resolved_cid not in in_memory_chats:
             in_memory_chats[resolved_cid] = []
         in_memory_chats[resolved_cid].append({"role": "user", "content": user_visible_message})
-        in_memory_chats[resolved_cid].append({"role": "assistant", "content": reply})
+        in_memory_chats[resolved_cid].append(
+            _build_persisted_message_entry("assistant", reply, turn_metrics)
+        )
         chat_snapshot = list(in_memory_chats[resolved_cid])
 
     persist_conversation_metadata(
@@ -6735,6 +7148,7 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
             speed,
             user_visible_message,
             reply,
+            metrics=turn_metrics,
         )
     elif provider == "claude":
         persist_claude_exchange(
@@ -6745,6 +7159,7 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
             thinking,
             user_visible_message,
             reply,
+            metrics=turn_metrics,
         )
     elif provider == "kimi":
         persist_kimi_exchange(
@@ -6753,6 +7168,7 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
             model,
             user_visible_message,
             reply,
+            metrics=turn_metrics,
         )
     elif provider == "xai":
         persist_grok_exchange(
@@ -6762,6 +7178,7 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
             effort if capabilities["effort"] else None,
             user_visible_message,
             reply,
+            metrics=turn_metrics,
         )
     elif provider == "muse":
         persist_muse_exchange(
@@ -6771,6 +7188,7 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
             effort if capabilities["effort"] else None,
             user_visible_message,
             reply,
+            metrics=turn_metrics,
         )
     elif provider == "deepseek":
         persist_deepseek_exchange(
@@ -6779,6 +7197,7 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
             model,
             user_visible_message,
             reply,
+            metrics=turn_metrics,
         )
     elif provider == "zai":
         persist_zai_exchange(
@@ -6787,6 +7206,7 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
             model,
             user_visible_message,
             reply,
+            metrics=turn_metrics,
         )
 
     processed_reply = rewrite_local_media_links(reply)
@@ -6799,6 +7219,7 @@ def build_chat_response(request: ChatRequest, progress_callback=None, cancel_eve
         "effort": effort if provider in {"codex", "claude", "xai", "muse"} and capabilities["effort"] else None,
         "speed": speed if provider == "codex" else None,
         "thinking": thinking if provider in {"claude", "kimi", "xai", "muse", "local"} else None,
+        "metrics": turn_metrics,
     }
 
 

@@ -132,9 +132,14 @@ def build_zai_command(
 
 
 def parse_zai_stream_json(output: str) -> dict[str, Any]:
+    from response_metrics import extract_usage_token_counts
+
     session_id: Optional[str] = None
     text_parts: list[str] = []
     errors: list[str] = []
+    total_out_tokens = 0
+    total_in_tokens = 0
+    saw_in_tokens = False
     for raw_line in (output or "").splitlines():
         try:
             event = json.loads(raw_line)
@@ -155,7 +160,33 @@ def parse_zai_stream_json(output: str) -> dict[str, Any]:
             value = event.get("error") or event.get("message") or part.get("error")
             if value:
                 errors.append(str(value))
-    return {"session_id": session_id, "final_message": "".join(text_parts), "errors": errors}
+        raw_usage = (
+            part.get("tokens")
+            if isinstance(part.get("tokens"), dict)
+            else (
+                event.get("usage")
+                if isinstance(event.get("usage"), dict)
+                else event.get("tokens")
+            )
+        )
+        if isinstance(raw_usage, dict):
+            in_tok, out_tok = extract_usage_token_counts(raw_usage)
+            if out_tok is not None:
+                total_out_tokens += out_tok
+            if in_tok is not None:
+                total_in_tokens += in_tok
+                saw_in_tokens = True
+    usage_summary: Optional[dict[str, int]] = None
+    if total_out_tokens > 0:
+        usage_summary = {"output_tokens": total_out_tokens}
+        if saw_in_tokens:
+            usage_summary["input_tokens"] = total_in_tokens
+    return {
+        "session_id": session_id,
+        "final_message": "".join(text_parts),
+        "errors": errors,
+        "usage": usage_summary,
+    }
 
 
 def classify_zai_progress_line(source: str, line: str) -> Optional[dict[str, str]]:

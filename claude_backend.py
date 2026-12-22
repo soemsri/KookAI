@@ -18,6 +18,8 @@ import urllib.parse
 from functools import lru_cache
 from typing import Any, Optional
 
+from response_metrics import extract_usage_token_counts
+
 
 CLAUDE_SLUG_ALIASES = {
     "claude-mythos-5-1-high": "claude-mythos-5-1",
@@ -605,6 +607,10 @@ def parse_claude_stream_json(output: str, observed_at: Optional[float] = None) -
     assistant_messages: list[str] = []
     errors: list[str] = []
     rate_limits: Optional[dict[str, Any]] = None
+    result_usage: Optional[dict[str, Any]] = None
+    assistant_out_tokens = 0
+    assistant_in_tokens = 0
+    saw_assistant_in = False
 
     for raw_line in (output or "").splitlines():
         try:
@@ -621,9 +627,16 @@ def parse_claude_stream_json(output: str, observed_at: Optional[float] = None) -
         event_type = event.get("type")
         if event_type == "assistant":
             message = event.get("message")
-            text = _content_text(message.get("content") if isinstance(message, dict) else None)
-            if text:
-                assistant_messages.append(text)
+            if isinstance(message, dict):
+                text = _content_text(message.get("content"))
+                if text:
+                    assistant_messages.append(text)
+                in_tok, out_tok = extract_usage_token_counts(message.get("usage"))
+                if out_tok is not None:
+                    assistant_out_tokens += out_tok
+                if in_tok is not None:
+                    assistant_in_tokens += in_tok
+                    saw_assistant_in = True
         elif event_type == "result":
             result_text = event.get("result")
             if isinstance(result_text, str) and result_text:
@@ -632,6 +645,16 @@ def parse_claude_stream_json(output: str, observed_at: Optional[float] = None) -
                 error_text = event.get("error") or result_text or event.get("subtype")
                 if error_text:
                     errors.append(str(error_text))
+            in_tok, out_tok = extract_usage_token_counts(event.get("usage"))
+            if out_tok is not None:
+                usage_info: dict[str, Any] = {"output_tokens": out_tok}
+                if in_tok is not None:
+                    usage_info["input_tokens"] = in_tok
+                for dur_key in ("duration_api_ms", "duration_ms"):
+                    dur_val = event.get(dur_key)
+                    if isinstance(dur_val, (int, float)) and not isinstance(dur_val, bool) and dur_val > 0:
+                        usage_info[dur_key] = float(dur_val)
+                result_usage = usage_info
         elif event_type == "error":
             error = event.get("error") or event.get("message")
             if error:
@@ -646,11 +669,16 @@ def parse_claude_stream_json(output: str, observed_at: Optional[float] = None) -
 
     if not final_message and assistant_messages:
         final_message = assistant_messages[-1]
+    if result_usage is None and assistant_out_tokens > 0:
+        result_usage = {"output_tokens": assistant_out_tokens}
+        if saw_assistant_in:
+            result_usage["input_tokens"] = assistant_in_tokens
     return {
         "session_id": session_id,
         "final_message": final_message,
         "errors": errors,
         "rate_limits": rate_limits,
+        "usage": result_usage,
     }
 
 

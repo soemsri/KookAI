@@ -18,6 +18,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
+from response_metrics import extract_usage_token_counts
+
 
 DSH_CONVERSATION_PREFIX = "local_dsh_"
 DSH_LOCAL_PROVIDER_ID = "kookai-local"
@@ -559,6 +561,11 @@ def parse_dsh_stream_json(output: str) -> dict[str, Any]:
     text_parts: list[str] = []
     errors: list[str] = []
     seen_errors: set[str] = set()
+    step_input_tokens = 0
+    step_output_tokens = 0
+    saw_step_input = False
+    saw_step_output = False
+    fallback_usage: Optional[tuple[Optional[int], int]] = None
 
     def record_error(message: Optional[str]) -> None:
         clean = str(message or "").strip()
@@ -586,22 +593,48 @@ def parse_dsh_stream_json(output: str) -> dict[str, Any]:
             text = event.get("text")
             if isinstance(text, str) and text.strip():
                 text_parts.append(text)
+        elif event_type == "status" and event.get("phase") == "step_end":
+            in_tok, out_tok = extract_usage_token_counts(event.get("usage"))
+            if out_tok is not None:
+                step_output_tokens += out_tok
+                saw_step_output = True
+            if in_tok is not None:
+                step_input_tokens += in_tok
+                saw_step_input = True
         elif event_type == "final":
             final_text = event.get("text")
             if isinstance(final_text, str) and final_text:
                 final_message = final_text
             record_error(_format_dsh_reason_error(event.get("reason")))
+            in_tok, out_tok = extract_usage_token_counts(event.get("usage"))
+            if out_tok is not None:
+                fallback_usage = (in_tok, out_tok)
         elif event_type == "status" and event.get("phase") == "turn_end":
             record_error(_format_dsh_reason_error(event.get("reason")))
+            in_tok, out_tok = extract_usage_token_counts(event.get("usage"))
+            if out_tok is not None:
+                fallback_usage = (in_tok, out_tok)
         elif event_type == "error":
             record_error(event.get("message") or event.get("error"))
 
     if not final_message and text_parts:
         final_message = text_parts[-1]
+
+    usage_summary: Optional[dict[str, int]] = None
+    if saw_step_output and step_output_tokens > 0:
+        usage_summary = {"output_tokens": step_output_tokens}
+        if saw_step_input:
+            usage_summary["input_tokens"] = step_input_tokens
+    elif fallback_usage is not None:
+        usage_summary = {"output_tokens": fallback_usage[1]}
+        if fallback_usage[0] is not None:
+            usage_summary["input_tokens"] = fallback_usage[0]
+
     return {
         "session_id": session_id,
         "final_message": final_message,
         "errors": errors,
+        "usage": usage_summary,
     }
 
 

@@ -195,9 +195,14 @@ def build_deepseek_command(
 
 
 def parse_deepseek_stream_json(output: str) -> dict[str, Any]:
+    from response_metrics import extract_usage_token_counts
+
     session_id: Optional[str] = None
     assistant_parts: list[str] = []
     errors: list[str] = []
+    total_out_tokens = 0
+    total_in_tokens = 0
+    saw_in_tokens = False
 
     for raw_line in (output or "").splitlines():
         line = raw_line.strip()
@@ -225,6 +230,14 @@ def parse_deepseek_stream_json(output: str) -> dict[str, Any]:
             if error:
                 errors.append(str(error))
 
+        if isinstance(event.get("usage"), dict):
+            in_tok, out_tok = extract_usage_token_counts(event.get("usage"))
+            if out_tok is not None:
+                total_out_tokens += out_tok
+            if in_tok is not None:
+                total_in_tokens += in_tok
+                saw_in_tokens = True
+
     if not assistant_parts:
         plain_lines = [
             line for line in (output or "").splitlines()
@@ -233,10 +246,17 @@ def parse_deepseek_stream_json(output: str) -> dict[str, Any]:
         if plain_lines:
             assistant_parts = plain_lines
 
+    usage_summary: Optional[dict[str, int]] = None
+    if total_out_tokens > 0:
+        usage_summary = {"output_tokens": total_out_tokens}
+        if saw_in_tokens:
+            usage_summary["input_tokens"] = total_in_tokens
+
     return {
         "session_id": session_id,
         "final_message": "".join(assistant_parts) if assistant_parts else "",
         "errors": errors,
+        "usage": usage_summary,
     }
 
 

@@ -5,6 +5,7 @@ writes machine-specific model IDs into the shared catalog.
 """
 from __future__ import annotations
 
+import contextvars
 import copy
 import hashlib
 import http.client
@@ -16,14 +17,32 @@ import socket
 import threading
 import time
 import urllib.parse
-from typing import Optional
+from typing import Any, Optional
+
+from response_metrics import build_response_metrics, extract_usage_token_counts
 
 _cache_lock = threading.Lock()
 _cache = {}
 _UNSET = object()
+_last_local_metrics_var: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
+    "_last_local_metrics_var", default=None
+)
+
+
+def clear_last_local_metrics() -> None:
+    _last_local_metrics_var.set(None)
+
+
+def get_last_local_metrics() -> Optional[dict[str, Any]]:
+    metrics = _last_local_metrics_var.get()
+    return dict(metrics) if isinstance(metrics, dict) else None
 
 
 class LocalRequestCancelled(Exception):
+    pass
+
+
+class _LocalStreamOptionsUnsupported(RuntimeError):
     pass
 
 
@@ -95,6 +114,10 @@ def _classify_http_error(status: int, raw_body: bytes) -> RuntimeError:
         or (status == 400 and any(phrase in msg_lower for phrase in _CONTEXT_ERROR_PHRASES))
     )
     if not is_context_error:
+        if status in {400, 422} and "stream_options" in msg_lower:
+            return _LocalStreamOptionsUnsupported(
+                f"Local LLM returned HTTP {status}; check the model is running"
+            )
         return default_error
 
     prompt_tokens = _positive_int(err_obj.get("n_prompt_tokens"))
@@ -507,14 +530,25 @@ def discover_local_models(force=False, *, base_url=None, api_key=_UNSET, endpoin
         return result
 
 
-def complete_local(model, messages, *, thinking=False, progress_callback=None, cancel_event=None, max_tokens=4096, base_url=None, api_key=_UNSET):
+def complete_local(model, messages, *, thinking=False, progress_callback=None, cancel_event=None, max_tokens=4096, base_url=None, api_key=_UNSET, metrics_out=None):
+    clear_last_local_metrics()
+    if isinstance(metrics_out, dict):
+        metrics_out.clear()
     explicit_endpoint = base_url is not None or api_key is not _UNSET
     attempt_messages = list(messages) if isinstance(messages, list) else messages
+    include_stream_options = True
     while True:
         payload = {"model": model["cli_model"].removeprefix("local/"),
                    "messages": attempt_messages, "stream": True, "max_tokens": max_tokens}
+        if include_stream_options:
+            payload["stream_options"] = {"include_usage": True}
         if model["capabilities"]["thinking"]:
             payload["enable_thinking"] = thinking
+        req_start_ts = time.monotonic()
+        first_token_ts: Optional[float] = None
+        last_token_ts: Optional[float] = None
+        last_usage: Optional[dict[str, Any]] = None
+        last_timings: Optional[dict[str, Any]] = None
         if explicit_endpoint:
             events = _request("chat/completions", payload, cancel_event, base_url=base_url, api_key=api_key)
         else:
@@ -525,12 +559,25 @@ def complete_local(model, messages, *, thinking=False, progress_callback=None, c
             for event in events:
                 if event.get("error"):
                     raise RuntimeError("Local LLM generation failed; check the inference server")
+                if isinstance(event.get("usage"), dict):
+                    last_usage = event["usage"]
+                if isinstance(event.get("timings"), dict):
+                    last_timings = event["timings"]
                 choices = event.get("choices") or []
                 if not choices:
                     continue
                 choice = choices[0]
                 delta = choice.get("delta") or choice.get("message") or {}
                 content = delta.get("content")
+                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                has_token_delta = (isinstance(content, str) and bool(content)) or (
+                    isinstance(reasoning, str) and bool(reasoning)
+                )
+                if has_token_delta:
+                    now_ts = time.monotonic()
+                    if first_token_ts is None:
+                        first_token_ts = now_ts
+                    last_token_ts = now_ts
                 if isinstance(content, str) and content:
                     parts.append(content)
                     if progress_callback:
@@ -538,6 +585,10 @@ def complete_local(model, messages, *, thinking=False, progress_callback=None, c
                 if choice.get("finish_reason"):
                     finished = True
             break
+        except _LocalStreamOptionsUnsupported:
+            if parts or not include_stream_options or (cancel_event and cancel_event.is_set()):
+                raise
+            include_stream_options = False
         except LocalContextLengthExceeded:
             if parts or (cancel_event and cancel_event.is_set()):
                 raise
@@ -552,4 +603,49 @@ def complete_local(model, messages, *, thinking=False, progress_callback=None, c
             attempt_messages = shrunk
     if not finished or not parts:
         raise RuntimeError("Local LLM returned an incomplete or empty response")
+
+    end_ts = time.monotonic()
+    total_wall_s = max(0.0, end_ts - req_start_ts)
+    in_tok, out_tok = extract_usage_token_counts(last_usage)
+    if out_tok is None and isinstance(last_timings, dict):
+        t_in, t_out = extract_usage_token_counts(last_timings)
+        out_tok = t_out
+        if in_tok is None:
+            in_tok = t_in
+
+    engine_tps = None
+    decode_s = None
+    if isinstance(last_timings, dict):
+        engine_tps = last_timings.get("tokens_per_second")
+        if engine_tps is None:
+            engine_tps = last_timings.get("predicted_per_second")
+        raw_decode_s = last_timings.get("decode_s")
+        if isinstance(raw_decode_s, (int, float)) and not isinstance(raw_decode_s, bool) and raw_decode_s > 0:
+            decode_s = float(raw_decode_s)
+        else:
+            pred_ms = last_timings.get("predicted_ms")
+            if isinstance(pred_ms, (int, float)) and not isinstance(pred_ms, bool) and pred_ms > 0:
+                decode_s = float(pred_ms) / 1000.0
+
+    if engine_tps is None and decode_s is None and out_tok is not None:
+        if (
+            first_token_ts is not None
+            and last_token_ts is not None
+            and (last_token_ts - first_token_ts) >= 0.02
+            and out_tok > 1
+        ):
+            engine_tps = (out_tok - 1) / (last_token_ts - first_token_ts)
+        else:
+            decode_s = total_wall_s
+
+    metrics = build_response_metrics(
+        output_tokens=out_tok,
+        duration_s=decode_s,
+        tok_per_sec=engine_tps,
+        input_tokens=in_tok,
+        total_duration_s=total_wall_s,
+    )
+    _last_local_metrics_var.set(metrics)
+    if isinstance(metrics_out, dict) and metrics:
+        metrics_out.update(metrics)
     return "".join(parts)

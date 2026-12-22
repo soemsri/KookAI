@@ -978,7 +978,7 @@ document.addEventListener("DOMContentLoaded", () => {
         } else {
           messages.forEach((m, idx) => {
             const isLastMessage = (idx === messages.length - 1) && !liveTask;
-            appendMessage(m.role, m.content, !isLastMessage);
+            appendMessage(m.role, m.content, !isLastMessage, m.metrics || null);
           });
           if (liveTask) {
             const hasUserPrompt = messages.some(
@@ -1534,7 +1534,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (indicator) indicator.remove();
 
       if (data.status === "success") {
-        appendMessage("assistant", data.reply);
+        appendMessage("assistant", data.reply, false, data.metrics || null);
         if (resolvedCid && resolvedCid !== activeConversationId) {
           activeConversationId = resolvedCid;
           let displayTitle = taskRecord.message || "Conversation";
@@ -2212,7 +2212,41 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  function appendMessage(role, content, isDisabled = false) {
+  function formatResponseMetricsParts(metrics) {
+    if (!metrics || typeof metrics !== "object") return null;
+    if (metrics.is_estimated === true || metrics.estimated === true) return null;
+    const tps = metrics.tok_per_sec;
+    const outTokens = metrics.output_tokens;
+    if (typeof tps !== "number" || !Number.isFinite(tps) || tps <= 0 || tps > 100000) {
+      return null;
+    }
+    if (
+      typeof outTokens !== "number" ||
+      !Number.isFinite(outTokens) ||
+      !Number.isInteger(outTokens) ||
+      outTokens <= 0
+    ) {
+      return null;
+    }
+    const details = [`${outTokens.toLocaleString("en-US")} tok`];
+    const durMs = metrics.duration_ms;
+    if (typeof durMs === "number" && Number.isFinite(durMs) && durMs > 0) {
+      const sec = durMs / 1000;
+      if (sec < 60) {
+        details.push(`${sec.toFixed(1)}s`);
+      } else {
+        const mins = Math.floor(sec / 60);
+        const rem = Math.round(sec % 60);
+        details.push(`${mins}m ${rem}s`);
+      }
+    }
+    return {
+      speed: `⚡ ${tps.toFixed(1)} tok/s`,
+      details,
+    };
+  }
+
+  function appendMessage(role, content, isDisabled = false, metrics = null) {
     const row = document.createElement("div");
     row.className = `message-row ${role}`;
 
@@ -2244,6 +2278,32 @@ document.addEventListener("DOMContentLoaded", () => {
     } else {
       bubble.innerHTML = window.marked ? window.marked.parse(content) : content;
       upgradeInlineVideoImages(bubble);
+      if (role === "assistant") {
+        const metricsParts = formatResponseMetricsParts(metrics);
+        if (metricsParts) {
+          const footer = document.createElement("div");
+          footer.className = "message-metrics-footer";
+          footer.setAttribute("aria-label", "Response generation speed");
+
+          const speedSpan = document.createElement("span");
+          speedSpan.className = "message-metrics-speed";
+          speedSpan.textContent = metricsParts.speed;
+          footer.appendChild(speedSpan);
+
+          metricsParts.details.forEach((detail) => {
+            const sep = document.createElement("span");
+            sep.className = "message-metrics-sep";
+            sep.textContent = "·";
+            footer.appendChild(sep);
+
+            const item = document.createElement("span");
+            item.textContent = detail;
+            footer.appendChild(item);
+          });
+
+          bubble.appendChild(footer);
+        }
+      }
     }
 
     if (role !== "user") {

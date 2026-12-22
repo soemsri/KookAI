@@ -27,6 +27,11 @@ import {
   serializeModelUsage,
 } from '../utils/modelOrdering';
 import { getMediaType, resolveMediaUrl } from '../utils/mediaUrl';
+import {
+  formatResponseMetrics,
+  isValidResponseMetrics,
+  ResponseMetrics,
+} from '../utils/responseMetrics';
 import Svg, { Circle } from 'react-native-svg';
 import * as DocumentPicker from 'expo-document-picker';
 import { useEvent, useEventListener } from 'expo';
@@ -54,6 +59,7 @@ interface Message {
   role: 'user' | 'assistant';
   content: string;
   disabled?: boolean;
+  metrics?: ResponseMetrics | null;
 }
 
 interface Conversation {
@@ -3050,14 +3056,29 @@ setQueuedPromptList(nextQueue);
 
               if (isViewingThisConvo) {
                 if (response && response.reply) {
+                  const validMetrics = isValidResponseMetrics(response.metrics)
+                    ? response.metrics
+                    : undefined;
                   setMessages((prevMsgs) => {
                     const lastMsg = prevMsgs[prevMsgs.length - 1];
                     if (lastMsg && lastMsg.role === 'assistant' && lastMsg.content === response.reply) {
+                      if (validMetrics && !isValidResponseMetrics(lastMsg.metrics)) {
+                        const upgraded = [
+                          ...prevMsgs.slice(0, -1),
+                          { ...lastMsg, metrics: validMetrics },
+                        ];
+                        messagesRef.current = upgraded;
+                        return upgraded;
+                      }
                       return prevMsgs;
                     }
                     const updated: Message[] = [
                       ...prevMsgs,
-                      { role: 'assistant', content: String(response.reply) },
+                      {
+                        role: 'assistant',
+                        content: String(response.reply),
+                        ...(validMetrics ? { metrics: validMetrics } : {}),
+                      },
                     ];
                     messagesRef.current = updated;
                     return updated;
@@ -4361,6 +4382,9 @@ setQueuedPromptList(nextQueue);
                 );
               }
 
+              const formattedMetrics =
+                msg.role === 'assistant' ? formatResponseMetrics(msg.metrics) : null;
+
               return (
                 <TouchableOpacity
                   key={index}
@@ -4375,6 +4399,24 @@ setQueuedPromptList(nextQueue);
                   ]}
                 >
                   {renderMessageContent(msg.content, msg.role)}
+                  {formattedMetrics ? (
+                    <View
+                      style={[
+                        styles.responseMetricsFooter,
+                        {
+                          borderColor: theme.borderColor,
+                          backgroundColor: isDark ? 'rgba(15, 17, 21, 0.55)' : 'rgba(255, 255, 255, 0.72)',
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.responseMetricsSpeedText, { color: theme.textPrimary }]}>
+                        {formattedMetrics.speedText}
+                      </Text>
+                      <Text style={[styles.responseMetricsDetailText, { color: theme.textSecondary }]}>
+                        · {formattedMetrics.detailText}
+                      </Text>
+                    </View>
+                  ) : null}
                 </TouchableOpacity>
               );
             })
@@ -6128,6 +6170,27 @@ const styles = StyleSheet.create({
   assistantText: {
     fontSize: 14,
     lineHeight: 20,
+  },
+  responseMetricsFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    flexWrap: 'wrap',
+    gap: 5,
+    marginTop: 10,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  responseMetricsSpeedText: {
+    fontSize: 11,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  responseMetricsDetailText: {
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
   },
   stepperCard: {
     alignSelf: 'flex-start',

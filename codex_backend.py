@@ -23,6 +23,7 @@ from deepseek_backend import is_deepseek_model
 from grok_backend import is_grok_model
 from kimi_backend import is_kimi_model
 from muse_backend import is_muse_model
+from response_metrics import extract_usage_token_counts
 from zai_backend import is_zai_model
 
 
@@ -424,6 +425,9 @@ def parse_codex_jsonl(output: str) -> dict[str, Any]:
     final_message = ""
     errors: list[str] = []
     events: list[dict[str, Any]] = []
+    total_out_tokens = 0
+    total_in_tokens = 0
+    saw_in_tokens = False
 
     for raw_line in (output or "").splitlines():
         line = raw_line.strip()
@@ -451,11 +455,26 @@ def parse_codex_jsonl(output: str) -> dict[str, Any]:
             if error:
                 errors.append(str(error))
 
+        if isinstance(event.get("usage"), dict):
+            in_tok, out_tok = extract_usage_token_counts(event.get("usage"))
+            if out_tok is not None:
+                total_out_tokens += out_tok
+            if in_tok is not None:
+                total_in_tokens += in_tok
+                saw_in_tokens = True
+
+    usage_summary: Optional[dict[str, int]] = None
+    if total_out_tokens > 0:
+        usage_summary = {"output_tokens": total_out_tokens}
+        if saw_in_tokens:
+            usage_summary["input_tokens"] = total_in_tokens
+
     return {
         "session_id": session_id,
         "final_message": final_message,
         "errors": errors,
         "events": events,
+        "usage": usage_summary,
     }
 
 

@@ -13,6 +13,8 @@ import subprocess
 from functools import lru_cache
 from typing import Any, Optional
 
+from response_metrics import extract_usage_token_counts
+
 
 MUSE_MODEL_MAP = {
     "Muse Spark 1.2": "muse-spark-1.2",
@@ -245,6 +247,9 @@ def parse_muse_streaming_json(output: str) -> dict[str, Any]:
     text_parts: list[str] = []
     errors: list[str] = []
     stop_reason: Optional[str] = None
+    total_out_tokens = 0
+    total_in_tokens = 0
+    saw_in_tokens = False
 
     for raw_line in (output or "").splitlines():
         line = raw_line.strip()
@@ -274,6 +279,14 @@ def parse_muse_streaming_json(output: str) -> dict[str, Any]:
             if message:
                 errors.append(str(message))
 
+        if isinstance(event.get("usage"), dict):
+            in_tok, out_tok = extract_usage_token_counts(event.get("usage"))
+            if out_tok is not None:
+                total_out_tokens += out_tok
+            if in_tok is not None:
+                total_in_tokens += in_tok
+                saw_in_tokens = True
+
     if not text_parts:
         plain_lines = [
             line for line in (output or "").splitlines()
@@ -282,11 +295,18 @@ def parse_muse_streaming_json(output: str) -> dict[str, Any]:
         if plain_lines:
             text_parts = plain_lines
 
+    usage_summary: Optional[dict[str, int]] = None
+    if total_out_tokens > 0:
+        usage_summary = {"output_tokens": total_out_tokens}
+        if saw_in_tokens:
+            usage_summary["input_tokens"] = total_in_tokens
+
     return {
         "session_id": session_id,
         "final_message": "".join(text_parts) if text_parts else "",
         "errors": errors,
         "stop_reason": stop_reason,
+        "usage": usage_summary,
     }
 
 

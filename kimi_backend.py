@@ -13,6 +13,8 @@ import subprocess
 from functools import lru_cache
 from typing import Any, Optional
 
+from response_metrics import extract_usage_token_counts
+
 
 KIMI_MODEL_MAP = {
     "Kimi K3": "kimi-for-coding/k3",
@@ -157,6 +159,9 @@ def parse_kimi_stream_json(output: str) -> dict[str, Any]:
     session_id: Optional[str] = None
     assistant_parts: list[str] = []
     errors: list[str] = []
+    total_out_tokens = 0
+    total_in_tokens = 0
+    saw_in_tokens = False
 
     for raw_line in (output or "").splitlines():
         line = raw_line.strip()
@@ -184,10 +189,25 @@ def parse_kimi_stream_json(output: str) -> dict[str, Any]:
             if error:
                 errors.append(str(error))
 
+        if isinstance(event.get("usage"), dict):
+            in_tok, out_tok = extract_usage_token_counts(event.get("usage"))
+            if out_tok is not None:
+                total_out_tokens += out_tok
+            if in_tok is not None:
+                total_in_tokens += in_tok
+                saw_in_tokens = True
+
+    usage_summary: Optional[dict[str, int]] = None
+    if total_out_tokens > 0:
+        usage_summary = {"output_tokens": total_out_tokens}
+        if saw_in_tokens:
+            usage_summary["input_tokens"] = total_in_tokens
+
     return {
         "session_id": session_id,
         "final_message": "\n".join(assistant_parts),
         "errors": errors,
+        "usage": usage_summary,
     }
 
 
