@@ -1,0 +1,10 @@
+fastapi>=0.110
+uvicorn>=0.27
+httpx>=0.27
+pydantic>=2.6
+beautifulsoup4>=4.12
+lxml>=5.0
+pytest>=8.0
+# optional escalation-ladder tiers (gracefully skipped when absent):
+# curl-cffi>=0.5
+# playwright>=1.40

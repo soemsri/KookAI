@@ -1,0 +1,11 @@
+# TaskForge demo — pinned to versions verified in D:\Gemini\Project\KookAI\venv
+fastapi>=0.140
+starlette>=1.3
+uvicorn>=0.51
+sqlalchemy>=2.1
+pydantic>=2.13
+PyJWT>=2.15
+bcrypt>=5.1
+websockets>=17.4        # required only for live `uvicorn` WebSocket serving
+httpx>=0.28             # TestClient / smoke tests
+pytest>=9.1

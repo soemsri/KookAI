@@ -1,0 +1,18 @@
+{
+  "source_url": "https://example.com/demo-article",
+  "title": "ทดสอบระบบ ingest QUANT Knowledge",
+  "body": "นี่คือบทความทดสอบสำหรับรันระบบจริง จะผ่าน quality gate แบบ deterministic โดยจะมีเนื้อหาภาษาไทยยาวเพียงพอ และผ่าน normalization ของวันที่ราคาและหน่วยพื้นที่ไทยด้วย ราคาเริ่มต้น 2.9 ล้านบาท พื้นที่ 1-3-50 ไร่-งาน-ตร.ว.",
+  "published": {
+    "iso_date": "2026-12-07",
+    "original": "7 ธันวาคม 2569",
+    "timezone_assumption": "none",
+    "warnings": ["date_only_no_time_evidence"]
+  },
+  "price": 2900000,
+  "currency": "THB",
+  "media_urls": [
+    {"url": "https://cdn.example.com/cover.jpg?x-amz-signature=abc123&expires=1893456000", "role": "cover", "url_access_mode": "signed"}
+  ],
+  "category": "อสังหาริมทรัพย์",
+  "page_type": "article"
+}

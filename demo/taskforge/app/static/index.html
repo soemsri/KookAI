@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TaskForge — Kanban Board</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="toasts" aria-live="polite"></div>
+
+  <!-- ============ AUTH VIEW ============ -->
+  <section id="view-auth" class="view hidden">
+    <div class="auth-card">
+      <h1>TaskForge</h1>
+      <p class="subtitle">Real-time Kanban API demo / บอร์ดงานแบบเรียลไทม์</p>
+      <div class="tabs">
+        <button id="tab-login" class="tab active" type="button">Login / เข้าสู่ระบบ</button>
+        <button id="tab-register" class="tab" type="button">Register / สมัครสมาชิก</button>
+      </div>
+      <form id="form-login">
+        <label>Username
+          <input name="username" required minlength="3" maxlength="32" autocomplete="username">
+        </label>
+        <label>Password
+          <input name="password" type="password" required minlength="6" autocomplete="current-password">
+        </label>
+        <button class="primary" type="submit">Login</button>
+      </form>
+      <form id="form-register" class="hidden">
+        <label>Username <small>(3–32 chars, A–Z a–z 0–9 _ . -)</small>
+          <input name="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]{3,32}" autocomplete="username">
+        </label>
+        <label>Password <small>(min 6)</small>
+          <input name="password" type="password" required minlength="6" maxlength="128" autocomplete="new-password">
+        </label>
+        <button class="primary" type="submit">Create account</button>
+      </form>
+      <p id="auth-error" class="error hidden"></p>
+    </div>
+  </section>
+
+  <!-- ============ APP VIEW ============ -->
+  <section id="view-app" class="view hidden">
+    <header class="topbar">
+      <strong class="brand">TaskForge</strong>
+      <span id="live-indicator" class="live off" title="WebSocket status">● live</span>
+      <span class="spacer"></span>
+      <span id="whoami" class="whoami"></span>
+      <button id="btn-logout" type="button">Logout / ออกจากระบบ</button>
+    </header>
+
+    <div class="layout">
+      <!-- ---- projects sidebar ---- -->
+      <aside class="sidebar">
+        <h2>My Projects / โปรเจกต์ของฉัน</h2>
+        <ul id="project-list"></ul>
+        <form id="form-project" class="inline-form">
+          <input name="name" placeholder="New project name" required maxlength="128">
+          <input name="description" placeholder="Description (optional)" maxlength="1024">
+          <button class="primary" type="submit">+ Create</button>
+        </form>
+      </aside>
+
+      <!-- ---- main panel ---- -->
+      <main class="main">
+        <div id="board-wrap" class="hidden">
+          <div class="board-head">
+            <h2 id="board-title"></h2>
+            <span id="my-role-badge" class="role-badge"></span>
+          </div>
+
+          <!-- filters / pagination -->
+          <div class="filters">
+            <label>Per page
+              <select id="f-per-page">
+                <option>10</option>
+                <option selected>20</option>
+                <option>50</option>
+                <option>100</option>
+              </select>
+            </label>
+            <label>Status
+              <select id="f-status">
+                <option value="">all</option>
+                <option value="todo">todo</option>
+                <option value="in_progress">in_progress</option>
+                <option value="done">done</option>
+              </select>
+            </label>
+            <label>Priority
+              <select id="f-priority">
+                <option value="">all</option>
+                <option value="low">low</option>
+                <option value="med">med</option>
+                <option value="high">high</option>
+              </select>
+            </label>
+            <label>Tag
+              <input id="f-tag" type="text" placeholder="tag name">
+            </label>
+            <label>Sort
+              <select id="f-sort">
+                <option value="created_at">created ↑</option>
+                <option value="-created_at" selected>created ↓</option>
+                <option value="updated_at">updated ↑</option>
+                <option value="-updated_at">updated ↓</option>
+                <option value="due_date">due ↑</option>
+                <option value="-due_date">due ↓</option>
+                <option value="priority">priority ↑</option>
+                <option value="-priority">priority ↓</option>
+                <option value="title">title ↑</option>
+                <option value="-title">title ↓</option>
+                <option value="status">status ↑</option>
+                <option value="-status">status ↓</option>
+              </select>
+            </label>
+            <span class="spacer"></span>
+            <span id="page-info" class="page-info"></span>
+            <button id="btn-prev" type="button">‹ Prev</button>
+            <button id="btn-next" type="button">Next ›</button>
+          </div>
+
+          <!-- kanban columns -->
+          <div class="board">
+            <div class="column" data-status="todo">
+              <h3>To Do / งานรอทำ <span class="count" data-count="todo"></span></h3>
+              <div class="cards" data-drop="todo"></div>
+            </div>
+            <div class="column" data-status="in_progress">
+              <h3>In Progress / กำลังทำ <span class="count" data-count="in_progress"></span></h3>
+              <div class="cards" data-drop="in_progress"></div>
+            </div>
+            <div class="column" data-status="done">
+              <h3>Done / เสร็จแล้ว <span class="count" data-count="done"></span></h3>
+              <div class="cards" data-drop="done"></div>
+            </div>
+          </div>
+          <button id="btn-new-task" class="primary big hidden" type="button">+ New Task / เพิ่มงาน</button>
+        </div>
+
+        <div id="board-placeholder" class="placeholder">
+          Select or create a project to see its board.<br>
+          เลือกหรือสร้างโปรเจกต์เพื่อดูบอร์ด
+        </div>
+
+        <!-- members panel -->
+        <div id="members-wrap" class="hidden">
+          <h3>Members / สมาชิก</h3>
+          <ul id="member-list"></ul>
+          <form id="form-invite" class="inline-form hidden">
+            <input name="username" placeholder="username to invite" required>
+            <select name="role">
+              <option value="editor">editor</option>
+              <option value="viewer">viewer</option>
+            </select>
+            <button class="primary" type="submit">Invite /เชิญ</button>
+          </form>
+        </div>
+      </main>
+    </div>
+  </section>
+
+  <!-- ============ TASK MODAL ============ -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true">
+      <h3 id="modal-title">Task</h3>
+      <form id="form-task">
+        <label>Title *
+          <input name="title" required maxlength="256">
+        </label>
+        <label>Description
+          <textarea name="description" rows="3" maxlength="4096"></textarea>
+        </label>
+        <div class="row">
+          <label>Status
+            <select name="status">
+              <option value="todo">todo</option>
+              <option value="in_progress">in_progress</option>
+              <option value="done">done</option>
+            </select>
+          </label>
+          <label>Priority
+            <select name="priority">
+              <option value="low">low</option>
+              <option value="med" selected>med</option>
+              <option value="high">high</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <label>Due date
+            <input name="due_date" type="datetime-local">
+          </label>
+          <label>Assignee
+            <select name="assignee_id">
+              <option value="">— unassigned —</option>
+            </select>
+          </label>
+        </div>
+        <label>Tags <small>(comma separated)</small>
+          <input name="tag_names" type="text" placeholder="e.g. backend, urgent">
+        </label>
+        <div class="modal-actions">
+          <button id="btn-delete-task" class="danger hidden" type="button">Delete / ลบ</button>
+          <span class="spacer"></span>
+          <button type="button" id="btn-cancel-task">Cancel</button>
+          <button class="primary" type="submit">Save / บันทึก</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
