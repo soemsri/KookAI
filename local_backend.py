@@ -9,6 +9,7 @@ import copy
 import hashlib
 import http.client
 import json
+import logging
 import os
 import re
 import socket
@@ -24,6 +25,136 @@ _UNSET = object()
 
 class LocalRequestCancelled(Exception):
     pass
+
+
+class LocalContextLengthExceeded(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        prompt_tokens: Optional[int] = None,
+        max_context: Optional[int] = None,
+    ):
+        super().__init__(message)
+        self.prompt_tokens = prompt_tokens
+        self.max_context = max_context
+
+
+_CONTEXT_ERROR_CODES = {"context_length_exceeded", "exceed_context_size_error"}
+_CONTEXT_ERROR_PHRASES = (
+    "context window",
+    "maximum context length",
+    "context_length_exceeded",
+    "exceeds the available context size",
+    "prompt is too long",
+    "reduce the length of the messages",
+)
+_VELTRA_CTX_RE = re.compile(
+    r"\bprompt is (\d+) tokens\b.*?\b(\d+)-token context window\b",
+    re.IGNORECASE,
+)
+_OPENAI_MAX_CTX_RE = re.compile(
+    r"\bmaximum context length is (\d+) tokens\b.*?\b(\d+) tokens\b",
+    re.IGNORECASE,
+)
+
+
+def _positive_int(value) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    return None
+
+
+def _classify_http_error(status: int, raw_body: bytes) -> RuntimeError:
+    """Map known structured error responses without echoing raw upstream text."""
+    default_error = RuntimeError(
+        f"Local LLM returned HTTP {status}; check the model is running"
+    )
+    if not raw_body:
+        return default_error
+    try:
+        parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
+    except (ValueError, TypeError):
+        return default_error
+    if not isinstance(parsed, dict):
+        return default_error
+    err_obj = parsed.get("error")
+    if not isinstance(err_obj, dict):
+        err_obj = parsed
+
+    code = str(err_obj.get("code") or "").strip().lower()
+    err_type = str(err_obj.get("type") or "").strip().lower()
+    msg = str(err_obj.get("message") or "")
+    msg_lower = msg.lower()
+
+    is_context_error = (
+        code in _CONTEXT_ERROR_CODES
+        or err_type in _CONTEXT_ERROR_CODES
+        or (status == 400 and any(phrase in msg_lower for phrase in _CONTEXT_ERROR_PHRASES))
+    )
+    if not is_context_error:
+        return default_error
+
+    prompt_tokens = _positive_int(err_obj.get("n_prompt_tokens"))
+    max_context = _positive_int(err_obj.get("n_ctx"))
+    if prompt_tokens is None or max_context is None:
+        m = _VELTRA_CTX_RE.search(msg)
+        if m:
+            prompt_tokens = int(m.group(1))
+            max_context = int(m.group(2))
+        else:
+            m2 = _OPENAI_MAX_CTX_RE.search(msg)
+            if m2:
+                max_context = int(m2.group(1))
+                prompt_tokens = int(m2.group(2))
+
+    if prompt_tokens and max_context:
+        clean_msg = (
+            f"Local LLM prompt exceeded the model context window "
+            f"({prompt_tokens} > {max_context} tokens); shorten the message or start a new chat"
+        )
+    else:
+        clean_msg = (
+            "Local LLM prompt exceeded the model context window; "
+            "shorten the message or start a new chat"
+        )
+    return LocalContextLengthExceeded(
+        clean_msg,
+        prompt_tokens=prompt_tokens,
+        max_context=max_context,
+    )
+
+
+def _drop_oldest_history_messages(messages: list) -> Optional[list]:
+    """Drop at least the oldest half of non-system prior turns, preserving role order."""
+    if not isinstance(messages, list) or len(messages) < 2:
+        return None
+    sys_end = 0
+    while (
+        sys_end < len(messages)
+        and isinstance(messages[sys_end], dict)
+        and messages[sys_end].get("role") == "system"
+    ):
+        sys_end += 1
+    if len(messages) - sys_end < 2:
+        return None
+    last_msg = messages[-1]
+    if not isinstance(last_msg, dict) or last_msg.get("role") != "user":
+        return None
+    middle = messages[sys_end:-1]
+    if not middle:
+        return None
+    drop_count = max(1, (len(middle) + 1) // 2)
+    remaining = middle[drop_count:]
+    while remaining and (
+        not isinstance(remaining[0], dict) or remaining[0].get("role") != "user"
+    ):
+        remaining = remaining[1:]
+    if len(remaining) == len(middle):
+        return None
+    return list(messages[:sys_end]) + list(remaining) + [last_msg]
 
 
 def normalize_base_url(raw_url: str) -> str:
@@ -69,11 +200,23 @@ def _request(path, payload=None, cancel_event=None, *, base_url=None, api_key=_U
     def watch_cancel():
         while not finished.wait(0.1):
             if cancel_event.is_set():
-                if conn.sock:
+                sock = conn.sock
+                if sock:
                     try:
-                        conn.sock.shutdown(socket.SHUT_RDWR)
+                        sock.shutdown(socket.SHUT_RDWR)
                     except OSError:
                         pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    if os.name == "nt":
+                        # On Windows, http.client holds _io_refs via makefile(), so
+                        # sock.close() alone does not abort a blocked recv().
+                        try:
+                            sock._real_close()
+                        except (AttributeError, OSError):
+                            pass
                 return
 
     watcher = None
@@ -98,7 +241,8 @@ def _request(path, payload=None, cancel_event=None, *, base_url=None, api_key=_U
         check_cancel()
         if response.status >= 400:
             # Do not forward arbitrary server bodies (which may contain secrets).
-            raise RuntimeError(f"Local LLM returned HTTP {response.status}; check the model is running")
+            raw_err = response.read(4096)
+            raise _classify_http_error(response.status, raw_err)
         if "text/event-stream" not in response.getheader("Content-Type", ""):
             yield json.loads(response.read())
             check_cancel()
@@ -364,32 +508,48 @@ def discover_local_models(force=False, *, base_url=None, api_key=_UNSET, endpoin
 
 
 def complete_local(model, messages, *, thinking=False, progress_callback=None, cancel_event=None, max_tokens=4096, base_url=None, api_key=_UNSET):
-    payload = {"model": model["cli_model"].removeprefix("local/"),
-               "messages": messages, "stream": True, "max_tokens": max_tokens}
-    if model["capabilities"]["thinking"]:
-        payload["enable_thinking"] = thinking
     explicit_endpoint = base_url is not None or api_key is not _UNSET
-    if explicit_endpoint:
-        events = _request("chat/completions", payload, cancel_event, base_url=base_url, api_key=api_key)
-    else:
-        events = _request("chat/completions", payload, cancel_event)
-    parts = []
-    finished = False
-    for event in events:
-        if event.get("error"):
-            raise RuntimeError("Local LLM generation failed; check the inference server")
-        choices = event.get("choices") or []
-        if not choices:
-            continue
-        choice = choices[0]
-        delta = choice.get("delta") or choice.get("message") or {}
-        content = delta.get("content")
-        if isinstance(content, str) and content:
-            parts.append(content)
-            if progress_callback:
-                progress_callback("progress", content)
-        if choice.get("finish_reason"):
-            finished = True
+    attempt_messages = list(messages) if isinstance(messages, list) else messages
+    while True:
+        payload = {"model": model["cli_model"].removeprefix("local/"),
+                   "messages": attempt_messages, "stream": True, "max_tokens": max_tokens}
+        if model["capabilities"]["thinking"]:
+            payload["enable_thinking"] = thinking
+        if explicit_endpoint:
+            events = _request("chat/completions", payload, cancel_event, base_url=base_url, api_key=api_key)
+        else:
+            events = _request("chat/completions", payload, cancel_event)
+        parts = []
+        finished = False
+        try:
+            for event in events:
+                if event.get("error"):
+                    raise RuntimeError("Local LLM generation failed; check the inference server")
+                choices = event.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                delta = choice.get("delta") or choice.get("message") or {}
+                content = delta.get("content")
+                if isinstance(content, str) and content:
+                    parts.append(content)
+                    if progress_callback:
+                        progress_callback("progress", content)
+                if choice.get("finish_reason"):
+                    finished = True
+            break
+        except LocalContextLengthExceeded:
+            if parts or (cancel_event and cancel_event.is_set()):
+                raise
+            shrunk = _drop_oldest_history_messages(attempt_messages)
+            if shrunk is None:
+                raise
+            logging.warning(
+                "Local LLM prompt exceeded context window; retrying after trimming history (%d -> %d messages)",
+                len(attempt_messages),
+                len(shrunk),
+            )
+            attempt_messages = shrunk
     if not finished or not parts:
         raise RuntimeError("Local LLM returned an incomplete or empty response")
     return "".join(parts)

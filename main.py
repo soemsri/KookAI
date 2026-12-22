@@ -15,6 +15,7 @@ LOCAL_ENV_RELOAD_KEYS = (
     "KOOKAI_LOCAL_HARNESS",
     "KOOKAI_LOCAL_VISION",
     "KOOKAI_LOCAL_THINKING",
+    "KOOKAI_LOCAL_DIRECT_HISTORY_CHARS",
     "KOOKAI_DSH_CONTEXT_WINDOW",
     "KOOKAI_DSH_MAX_TOKENS",
     "KOOKAI_DSH_DEFAULT_MAX_TOKENS",
@@ -343,6 +344,8 @@ from veltraqwen4_backend import (
     api_key as veltraqwen4_api_key,
     base_url as veltraqwen4_base_url,
     discover_models as discover_veltraqwen4_models,
+    dsh_env as veltraqwen4_dsh_env,
+    use_harness as veltraqwen4_use_harness,
 )
 from profile_manager import (
     create_profile,
@@ -5052,9 +5055,14 @@ def run_dsh_local_cli(
 
         dsh_path = resolve_dsh_executable()
         env = build_dsh_environment(url, raw_model_id, api_key=api_key)
-        # The DGX 1214 profile only changes DSH settings for its own endpoint;
+        # Per-endpoint DSH profiles only change DSH settings for their own endpoint;
         # the primary endpoint keeps the ambient KOOKAI_DSH_* configuration.
-        settings_env = dgx1214_dsh_env(env) if endpoint == LOCAL_ENDPOINT_DGX1214 else env
+        if endpoint == LOCAL_ENDPOINT_DGX1214:
+            settings_env = dgx1214_dsh_env(env)
+        elif endpoint == LOCAL_ENDPOINT_VELTRAQWEN4:
+            settings_env = veltraqwen4_dsh_env(env)
+        else:
+            settings_env = env
         thinking_control = thinking if model.get("capabilities", {}).get("thinking") else None
         raw_vision = model.get("capabilities", {}).get("vision")
         vision_control = raw_vision if isinstance(raw_vision, bool) else None
@@ -5230,16 +5238,146 @@ def run_claude_local_cli(
     )
 
 
+DEFAULT_LOCAL_DIRECT_HISTORY_CHARS = 24000
+DEFAULT_VELTRAQWEN4_HISTORY_CHARS = 12000
+DEFAULT_LOCAL_DIRECT_HISTORY_PAIRS = 10
+LOCAL_DIRECT_HISTORY_CACHE_STRIDE_PAIRS = 3
+
+_FAILOVER_NOTICE_PREFIX_RE = re.compile(
+    r"^\s*⚠️\s*\*\[Automatic Failover:[^\n]*\]\*\s*",
+)
+_UPSTREAM_API_ERROR_PREFIX_RE = re.compile(
+    r"^\[[A-Za-z0-9 _.-]+ API Error\b",
+    re.IGNORECASE,
+)
+
+
+def _resolve_local_direct_history_max_chars(endpoint: str) -> int:
+    raw = ""
+    if endpoint == LOCAL_ENDPOINT_VELTRAQWEN4:
+        raw = str(os.environ.get("KOOKAI_VELTRAQWEN4_HISTORY_CHARS", "") or "").strip()
+    if not raw:
+        raw = str(os.environ.get("KOOKAI_LOCAL_DIRECT_HISTORY_CHARS", "") or "").strip()
+    default_chars = (
+        DEFAULT_VELTRAQWEN4_HISTORY_CHARS
+        if endpoint == LOCAL_ENDPOINT_VELTRAQWEN4
+        else DEFAULT_LOCAL_DIRECT_HISTORY_CHARS
+    )
+    if not raw:
+        return default_chars
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return default_chars
+    if parsed == 0:
+        return 0
+    return max(1000, parsed) if parsed > 0 else default_chars
+
+
+def _sanitize_local_assistant_history_content(content: Any) -> Optional[str]:
+    if not isinstance(content, str):
+        return None
+    cleaned = _FAILOVER_NOTICE_PREFIX_RE.sub("", content).strip()
+    if not cleaned:
+        return None
+    if (
+        cleaned.startswith("⏹️ **Prompt cancelled")
+        or is_execution_failure(cleaned)
+        or _UPSTREAM_API_ERROR_PREFIX_RE.match(cleaned)
+    ):
+        return None
+    return cleaned
+
+
+def _select_local_direct_history_messages(
+    prior: list,
+    *,
+    max_chars: int,
+    max_pairs: int = DEFAULT_LOCAL_DIRECT_HISTORY_PAIRS,
+) -> list[dict]:
+    """Build clean alternating (user, assistant) history within a char budget.
+
+    Synthetic error/cancelled assistant replies are dropped together with their
+    paired user prompt so failed retries do not pollute local chat history or
+    break strict user/assistant role alternation. When older turns must be
+    trimmed, the start index snaps to a small pair stride so consecutive turns
+    share the same prompt prefix and hit the inference server's KV prefix cache.
+    """
+    if not prior or max_chars <= 0 or max_pairs <= 0:
+        return []
+
+    pairs: list[tuple[str, str]] = []
+    pending_user: Optional[str] = None
+    for item in prior:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        raw_content = item.get("content")
+        if role == "user":
+            if isinstance(raw_content, str) and raw_content.strip():
+                pending_user = raw_content
+            else:
+                pending_user = None
+        elif role == "assistant":
+            if pending_user is None:
+                continue
+            clean_assistant = _sanitize_local_assistant_history_content(raw_content)
+            if clean_assistant is None:
+                # Drop both the failed/cancelled assistant bubble and its prompt.
+                pending_user = None
+                continue
+            pairs.append((pending_user, clean_assistant))
+            pending_user = None
+
+    if not pairs:
+        return []
+
+    n_pairs = len(pairs)
+    pair_sizes = [len(u) + len(a) for u, a in pairs]
+    if n_pairs <= max_pairs and sum(pair_sizes) <= max_chars:
+        start_idx = 0
+    else:
+        min_start = max(0, n_pairs - max_pairs)
+        running_chars = sum(pair_sizes[min_start:])
+        while min_start < n_pairs and running_chars > max_chars:
+            running_chars -= pair_sizes[min_start]
+            min_start += 1
+        if min_start >= n_pairs:
+            # Allow a single moderately oversized recent turn (up to 2x target);
+            # complete_local() will still shed it automatically if the server
+            # reports context_length_exceeded.
+            if pair_sizes[-1] <= max_chars * 2:
+                start_idx = n_pairs - 1
+            else:
+                return []
+        elif min_start > 0:
+            stride = LOCAL_DIRECT_HISTORY_CACHE_STRIDE_PAIRS
+            aligned = ((min_start + stride - 1) // stride) * stride
+            start_idx = aligned if aligned < n_pairs else min_start
+        else:
+            start_idx = 0
+
+    selected: list[dict] = []
+    for u_text, a_text in pairs[start_idx:]:
+        selected.append({"role": "user", "content": u_text})
+        selected.append({"role": "assistant", "content": a_text})
+    return selected
+
+
 def run_local_llm(message, model_name, conversation_id, workspace,
                   thinking=False, image_paths=None, progress_callback=None, cancel_event=None,
                   target="Sandbox"):
     model = resolve_catalog_model(load_runtime_model_catalog(), model_name)
     if not model or model["provider"] != "local":
         raise ValueError("Local model is unavailable. Start it in your inference server and refresh models.")
-    # Veltra Qwen4 is a direct OpenAI-compatible chat endpoint: bypass the
-    # workspace-tool harnesses (Qwen Code / DSH / Claude Code) so requests go
-    # straight to the Veltra server and do not depend on a CLI harness install.
-    use_local_harness = local_model_endpoint(model) != LOCAL_ENDPOINT_VELTRAQWEN4
+    # Veltra Qwen4 routes through the local tool harness by default now that
+    # veltra-server supports OpenAI tool calling, and falls back to direct chat
+    # when KOOKAI_VELTRAQWEN4_HARNESS=none/direct.
+    endpoint = local_model_endpoint(model)
+    use_local_harness = (
+        endpoint != LOCAL_ENDPOINT_VELTRAQWEN4
+        or veltraqwen4_use_harness()
+    )
     if use_local_harness and should_use_claude_local_harness():
         return run_claude_local_cli(
             message,
@@ -5277,16 +5415,22 @@ def run_local_llm(message, model_name, conversation_id, workspace,
     if image_paths:
         raise ValueError("Local LLM currently supports text chat only; remove image attachments")
     cid = conversation_id or "local_" + uuid.uuid4().hex
-    prior = in_memory_chats.get(cid)
-    if prior is None:
-        record = get_canonical_conversation(cid)
-        prior = (record or {}).get("messages", [])
-    in_memory_chats[cid] = list(prior)
+    with in_memory_chats_lock:
+        prior = in_memory_chats.get(cid)
+        if prior is None:
+            record = get_canonical_conversation(cid)
+            prior = list((record or {}).get("messages", []))
+            in_memory_chats[cid] = list(prior)
+        else:
+            prior = list(prior)
+    history_messages = _select_local_direct_history_messages(
+        prior,
+        max_chars=_resolve_local_direct_history_max_chars(endpoint),
+    )
     messages = [{"role": "system", "content":
                  "You are a local chat assistant. You have no tools or filesystem access. "
                  "Do not claim to read files or execute commands. Workspace: " + workspace}]
-    messages.extend({"role": m["role"], "content": m["content"]}
-                    for m in prior if m.get("role") in {"user", "assistant"})
+    messages.extend(history_messages)
     messages.append({"role": "user", "content": message})
     url, api_key = resolve_local_connection(model)
     try:

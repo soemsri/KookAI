@@ -84,11 +84,33 @@ class VeltraQwen4BackendTests(unittest.TestCase):
         self.assertEqual(model["local_endpoint"], "veltraqwen4")
         self.assertEqual(model["cli_model"], "local/Qwen/Qwen4-35B-A3B")
         self.assertEqual(model["label"], "Qwen/Qwen4-35B-A3B (Local)")
-        self.assertEqual(model["description"], veltraqwen4_backend.DESCRIPTION)
+        self.assertEqual(model["description"], veltraqwen4_backend.DESCRIPTION_HARNESS)
         self.assertFalse(model["capabilities"]["thinking"])
-        self.assertFalse(model["capabilities"]["vision"])
+        self.assertTrue(model["capabilities"]["vision"])
         self.assertEqual(model["capabilities"]["effort"], [])
         self.assertEqual(model["capabilities"]["speed"], [])
+
+    def test_discover_models_respects_direct_harness_and_vision_off_overrides(self):
+        payload = {"data": [{"id": "Qwen/Qwen4-35B-A3B", "owned_by": "veltra"}]}
+        with mock.patch.dict(
+            os.environ,
+            {"KOOKAI_VELTRAQWEN4_HARNESS": "none", "KOOKAI_VELTRAQWEN4_VISION": "0"},
+        ), mock.patch.object(local_backend, "_request", return_value=iter([payload])):
+            models = veltraqwen4_backend.discover_models(force=True)
+        self.assertEqual(len(models), 1)
+        self.assertEqual(models[0]["description"], veltraqwen4_backend.DESCRIPTION_DIRECT)
+        self.assertFalse(models[0]["capabilities"]["vision"])
+
+    def test_dsh_env_applies_veltra_defaults_and_overrides(self):
+        env = veltraqwen4_backend.dsh_env(
+            {
+                "KOOKAI_DSH_CONTEXT_WINDOW": "131072",
+                "KOOKAI_VELTRAQWEN4_DSH_DEFAULT_MAX_TOKENS": "4096",
+            }
+        )
+        self.assertEqual(env["KOOKAI_DSH_CONTEXT_WINDOW"], "32768")
+        self.assertEqual(env["KOOKAI_DSH_DEFAULT_MAX_TOKENS"], "4096")
+        self.assertEqual(env["KOOKAI_DSH_MAX_REQUEST_IMAGES"], "8")
 
     def test_offline_endpoint_returns_empty_list_without_raising(self):
         with mock.patch.object(local_backend, "_request", side_effect=OSError("offline")):
@@ -143,7 +165,7 @@ class VeltraQwen4RoutingTests(unittest.TestCase):
                 main.resolve_local_connection(VELTRA_LOCAL_MODEL)
         self.assertIn("KOOKAI_VELTRAQWEN4_URL", str(ctx.exception))
 
-    def test_run_local_llm_bypasses_tool_harnesses_and_uses_direct_chat(self):
+    def test_run_local_llm_routes_veltraqwen4_through_dsh_by_default(self):
         catalog = {
             "schema_version": 1,
             "catalog_version": "test-veltraqwen4",
@@ -151,6 +173,27 @@ class VeltraQwen4RoutingTests(unittest.TestCase):
             "models": [VELTRA_LOCAL_MODEL],
         }
         with mock.patch.object(main, "load_runtime_model_catalog", return_value=catalog), \
+             mock.patch.object(main, "should_use_claude_local_harness", return_value=False), \
+             mock.patch.object(main, "should_use_dsh_harness", return_value=True), \
+             mock.patch.object(main, "run_dsh_local_cli", return_value=("wrote file", "local_dsh_v1")) as run_dsh, \
+             mock.patch.object(main, "complete_local") as complete:
+            reply, cid = main.run_local_llm(
+                "hi", VELTRA_LOCAL_MODEL["id"], "conv_veltraqwen4_test", "agy"
+            )
+        self.assertEqual(reply, "wrote file")
+        self.assertEqual(cid, "local_dsh_v1")
+        run_dsh.assert_called_once()
+        complete.assert_not_called()
+
+    def test_run_local_llm_direct_chat_fallback_when_veltra_harness_none(self):
+        catalog = {
+            "schema_version": 1,
+            "catalog_version": "test-veltraqwen4",
+            "default_model": VELTRA_LOCAL_MODEL["id"],
+            "models": [VELTRA_LOCAL_MODEL],
+        }
+        with mock.patch.dict(os.environ, {"KOOKAI_VELTRAQWEN4_HARNESS": "none"}), \
+             mock.patch.object(main, "load_runtime_model_catalog", return_value=catalog), \
              mock.patch.object(main, "get_canonical_conversation", return_value=None), \
              mock.patch.object(main, "should_use_dsh_harness", return_value=True) as dsh, \
              mock.patch.object(main, "should_use_qwen_harness", return_value=True) as qwen, \
@@ -170,10 +213,113 @@ class VeltraQwen4RoutingTests(unittest.TestCase):
         qwen.assert_not_called()
         claude.assert_not_called()
 
+    def test_run_local_llm_trims_long_history_and_drops_failed_or_cancelled_turns(self):
+        catalog = {
+            "schema_version": 1,
+            "catalog_version": "test-veltraqwen4",
+            "default_model": VELTRA_LOCAL_MODEL["id"],
+            "models": [VELTRA_LOCAL_MODEL],
+        }
+        prior = []
+        for idx in range(16):
+            prior.append({"role": "user", "content": f"old-q-{idx} " + ("ก" * 1500)})
+            prior.append({"role": "assistant", "content": f"old-a-{idx} " + ("ข" * 1500)})
+        prior.extend(
+            [
+                {"role": "user", "content": "recent valid question"},
+                {
+                    "role": "assistant",
+                    "content": (
+                        "⚠️ *[Automatic Failover: Provider **agy** encountered an error or was unavailable. "
+                        "Successfully failed over to **codex** (GPT-5.4)]*\n\n"
+                        "recent valid answer"
+                    ),
+                },
+                {"role": "user", "content": "failed failover prompt"},
+                {
+                    "role": "assistant",
+                    "content": (
+                        "⚠️ *[Automatic Failover: Provider **agy** encountered an error or was unavailable. "
+                        "Successfully failed over to **muse** (Muse Spark 1.2)]*\n\n"
+                        "[Meta API Error 402]: Billing verification failed."
+                    ),
+                },
+                {"role": "user", "content": "cancelled prompt"},
+                {"role": "assistant", "content": "⏹️ **Prompt cancelled by user**"},
+                {"role": "user", "content": "Hi"},
+                {
+                    "role": "assistant",
+                    "content": "❌ **Execution Error**: Local LLM returned HTTP 400; check the model is running",
+                },
+            ]
+        )
+        original_len = len(prior)
+        chats = {"conv_long_veltra": list(prior)}
+        with mock.patch.dict(os.environ, {"KOOKAI_VELTRAQWEN4_HARNESS": "none"}), \
+             mock.patch.object(main, "load_runtime_model_catalog", return_value=catalog), \
+             mock.patch.object(main, "in_memory_chats", chats), \
+             mock.patch.object(main, "complete_local", return_value="สวัสดีครับ") as complete:
+            reply, cid = main.run_local_llm(
+                "Hi", VELTRA_LOCAL_MODEL["id"], "conv_long_veltra", "KookAI"
+            )
+        self.assertEqual(reply, "สวัสดีครับ")
+        self.assertEqual(cid, "conv_long_veltra")
+        # Canonical/in-memory transcript must not be destructively truncated by run_local_llm.
+        self.assertEqual(len(chats["conv_long_veltra"]), original_len)
+        sent_messages = complete.call_args.args[1]
+        self.assertEqual(sent_messages[0]["role"], "system")
+        non_system = sent_messages[1:]
+        self.assertEqual(non_system[-1], {"role": "user", "content": "Hi"})
+        # Strict user/assistant alternation starting with user.
+        expected_roles = ["user" if i % 2 == 0 else "assistant" for i in range(len(non_system))]
+        self.assertEqual([m["role"] for m in non_system], expected_roles)
+        history_chars = sum(len(m["content"]) for m in non_system[:-1])
+        self.assertLessEqual(history_chars, main.DEFAULT_VELTRAQWEN4_HISTORY_CHARS)
+        joined = "\n".join(m["content"] for m in non_system[:-1])
+        self.assertIn("recent valid question", joined)
+        self.assertIn("recent valid answer", joined)
+        self.assertNotIn("Automatic Failover", joined)
+        self.assertNotIn("Meta API Error", joined)
+        self.assertNotIn("Prompt cancelled by user", joined)
+        self.assertNotIn("Execution Error", joined)
+
+    def test_veltra_history_stride_preserves_prefix_across_consecutive_turns(self):
+        def make_pairs(count: int) -> list[dict]:
+            items: list[dict] = []
+            for idx in range(count):
+                items.append({"role": "user", "content": f"u-{idx}-" + ("a" * 600)})
+                items.append({"role": "assistant", "content": f"a-{idx}-" + ("b" * 600)})
+            return items
+
+        # Each pair is ~1,208 chars, so at most 9 pairs fit in 12,000 chars.
+        # Stride=3 keeps the oldest retained turn anchored across 3 consecutive turns:
+        # counts 10, 11, 12 -> min_start 1, 2, 3 -> all anchor at u-3;
+        # counts 13, 14, 15 -> min_start 4, 5, 6 -> all anchor at u-6.
+        starts_bucket_1 = [
+            main._select_local_direct_history_messages(make_pairs(n), max_chars=12000)[0]["content"][:6]
+            for n in (10, 11, 12)
+        ]
+        starts_bucket_2 = [
+            main._select_local_direct_history_messages(make_pairs(n), max_chars=12000)[0]["content"][:6]
+            for n in (13, 14, 15)
+        ]
+        self.assertEqual(starts_bucket_1, ["u-3-aa", "u-3-aa", "u-3-aa"])
+        self.assertEqual(starts_bucket_2, ["u-6-aa", "u-6-aa", "u-6-aa"])
+
+
 
 class VeltraQwen4CatalogAndConnectTests(unittest.TestCase):
     def setUp(self):
         local_backend._cache.clear()
+        self._env = mock.patch.dict(
+            os.environ,
+            {
+                "KOOKAI_DGX1214_ENABLED": "0",
+                "KOOKAI_VELTRAQWEN4_ENABLED": "0",
+            },
+        )
+        self._env.start()
+        self.addCleanup(self._env.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.catalog_path = os.path.join(self.tmp.name, "model_catalog.json")

@@ -507,3 +507,131 @@ class LocalEndpointRoutingTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             worker.join()
+
+    def test_complete_local_sheds_oldest_history_and_retries_on_context_overflow(self):
+        captured_messages = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                msgs = body.get("messages") or []
+                captured_messages.append(msgs)
+                total_chars = sum(len(m.get("content", "")) for m in msgs)
+                if total_chars > 120:
+                    err = json.dumps(
+                        {
+                            "error": {
+                                "message": (
+                                    f"the prompt is {total_chars} tokens, which leaves no room "
+                                    "in the 120-token context window (secret=sk-do-not-leak)"
+                                ),
+                                "type": "invalid_request_error",
+                                "param": None,
+                                "code": "context_length_exceeded",
+                            }
+                        }
+                    ).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(
+                    b'data: {"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+                )
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        base = f"http://127.0.0.1:{server.server_port}/v1"
+        try:
+            model = {
+                "cli_model": "local/Qwen/Qwen4-35B-A3B",
+                "capabilities": {"thinking": False},
+            }
+            messages = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "u1 " + ("x" * 70)},
+                {"role": "assistant", "content": "a1 " + ("y" * 70)},
+                {"role": "user", "content": "u2"},
+                {"role": "assistant", "content": "a2"},
+                {"role": "user", "content": "Hi"},
+            ]
+            reply = lb.complete_local(model, messages, base_url=base, api_key="")
+            self.assertEqual(reply, "recovered")
+            self.assertGreaterEqual(len(captured_messages), 2)
+            final_attempt = captured_messages[-1]
+            self.assertEqual(final_attempt[0], {"role": "system", "content": "sys"})
+            self.assertEqual(final_attempt[1]["role"], "user")
+            self.assertEqual(final_attempt[-1], {"role": "user", "content": "Hi"})
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
+
+    def test_single_oversized_prompt_raises_context_error_without_leaking_body(self):
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                calls.append(1)
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                err = json.dumps(
+                    {
+                        "error": {
+                            "message": (
+                                "the prompt is 65031 tokens, which leaves no room "
+                                "in the 16384-token context window sk-secret-token"
+                            ),
+                            "type": "invalid_request_error",
+                            "code": "context_length_exceeded",
+                        }
+                    }
+                ).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        base = f"http://127.0.0.1:{server.server_port}/v1"
+        try:
+            model = {
+                "cli_model": "local/Qwen/Qwen4-35B-A3B",
+                "capabilities": {"thinking": False},
+            }
+            with self.assertRaises(lb.LocalContextLengthExceeded) as ctx:
+                lb.complete_local(
+                    model,
+                    [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "huge"},
+                    ],
+                    base_url=base,
+                    api_key="",
+                )
+            self.assertEqual(len(calls), 1)
+            msg = str(ctx.exception)
+            self.assertIn("65031", msg)
+            self.assertIn("16384", msg)
+            self.assertIn("context window", msg)
+            self.assertNotIn("sk-secret-token", msg)
+            self.assertNotIn("check the model is running", msg)
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
