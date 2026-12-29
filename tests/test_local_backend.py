@@ -635,3 +635,80 @@ class LocalEndpointRoutingTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             worker.join()
+
+    def test_splash_discovers_top_level_vision_thinking_and_dedupes_local_root_alias(self):
+        import local_backend as lb
+
+        splash_payload = {
+            "object": "list",
+            "data": [
+                {
+                    "id": "local/Qwen4-35B-A3B",
+                    "owned_by": "splash",
+                    "vision": True,
+                    "input_modalities": ["text", "image", "pdf"],
+                    "reasoning": {"thinks": True, "efforts": ["low", "high", "xhigh"]},
+                },
+                {
+                    "id": "Qwen4-35B-A3B",
+                    "owned_by": "splash",
+                    "root": "local/Qwen4-35B-A3B",
+                    "vision": True,
+                    "input_modalities": ["text", "image", "pdf"],
+                    "reasoning": {"thinks": True, "efforts": ["low", "high", "xhigh"]},
+                },
+            ],
+        }
+        lb.clear_discovery_cache()
+        with patch.object(lb, "_request", return_value=iter([splash_payload])):
+            models = lb.discover_local_models(force=True)
+        self.assertEqual(len(models), 1)
+        self.assertEqual(models[0]["label"], "Qwen4-35B-A3B (Local)")
+        self.assertEqual(models[0]["cli_model"], "local/Qwen4-35B-A3B")
+        self.assertTrue(models[0]["capabilities"]["vision"])
+        self.assertTrue(models[0]["capabilities"]["thinking"])
+
+    def test_complete_local_forwards_session_affinity_header(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import json as _json
+        import threading
+        import local_backend as lb
+
+        seen_headers = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                seen_headers.append(dict(self.headers))
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunk = _json.dumps(
+                    {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+                )
+                self.wfile.write(f"data: {chunk}\n\ndata: [DONE]\n\n".encode("utf-8"))
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        base = f"http://127.0.0.1:{server.server_port}/v1"
+        try:
+            model = {"cli_model": "local/Qwen4-35B-A3B", "capabilities": {"thinking": False}}
+            reply = lb.complete_local(
+                model,
+                [{"role": "user", "content": "hi"}],
+                base_url=base,
+                api_key="",
+                session_id="local_conv_affinity_42",
+            )
+            self.assertEqual(reply, "ok")
+            self.assertEqual(len(seen_headers), 1)
+            lowered = {k.lower(): v for k, v in seen_headers[0].items()}
+            self.assertEqual(lowered.get("x-session-id"), "local_conv_affinity_42")
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()

@@ -17,7 +17,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@300;400;500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=7">
+  <link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
   <div class="app-layout">
@@ -1121,10 +1121,55 @@
     </div>
   </div>
 
+  <!-- Add Workspace Folder Modal -->
+  <div class="modal-overlay hidden" id="addFolderModal">
+    <div class="modal-card add-folder-modal-card">
+      <div class="modal-header">
+        <h3>Add Workspace Folder</h3>
+        <button type="button" class="close-modal-btn" id="closeAddFolderModalBtn" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body add-folder-modal-body">
+        <div class="add-folder-tabs" role="tablist">
+          <button type="button" class="add-folder-tab-btn active" data-add-folder-tab="existing" role="tab" aria-selected="true">Existing Folder</button>
+          <button type="button" class="add-folder-tab-btn" data-add-folder-tab="create" role="tab" aria-selected="false">New Folder</button>
+        </div>
+
+        <div id="addFolderExistingPanel" class="add-folder-panel">
+          <div class="add-folder-field">
+            <label for="addFolderPathInput">Folder Path</label>
+            <div class="add-folder-path-row">
+              <input type="text" id="addFolderPathInput" class="settings-input" placeholder="e.g. D:\Projects\MyApp" autocomplete="off" spellcheck="false">
+              <button type="button" id="browseFolderBtn" class="cli-action-btn">Browse…</button>
+            </div>
+          </div>
+          <div class="add-folder-field">
+            <label for="addFolderAliasInput">Display Name <span class="add-folder-optional">(optional)</span></label>
+            <input type="text" id="addFolderAliasInput" class="settings-input" placeholder="Defaults to folder name" autocomplete="off" spellcheck="false">
+          </div>
+          <p class="add-folder-help">Link any existing folder on this computer to your Workspaces list without moving files.</p>
+        </div>
+
+        <div id="addFolderCreatePanel" class="add-folder-panel hidden">
+          <div class="add-folder-field">
+            <label for="createFolderNameInput">New Project Folder Name</label>
+            <input type="text" id="createFolderNameInput" class="settings-input" placeholder="e.g. MyNewProject" autocomplete="off" spellcheck="false">
+          </div>
+          <p class="add-folder-help">Creates a new folder inside <code id="addFolderRootHint">workspace root</code>.</p>
+        </div>
+
+        <div id="addFolderError" class="add-folder-error hidden" role="alert"></div>
+      </div>
+      <div class="modal-footer add-folder-modal-footer">
+        <button type="button" class="cli-action-btn" id="cancelAddFolderBtn">Cancel</button>
+        <button type="button" class="settings-save-btn" id="submitAddFolderBtn">Add Folder</button>
+      </div>
+    </div>
+  </div>
+
   <div id="kookaiToastContainer" class="kookai-toast-container" aria-live="polite"></div>
 
   <!-- Markdown parser library -->
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-  <script src="script.js?v=14"></script>
+  <script src="script.js?v=15"></script>
 </body>
 </html>

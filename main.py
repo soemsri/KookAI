@@ -35,6 +35,8 @@ LOCAL_ENV_RELOAD_KEYS = (
     "KOOKAI_DSH_TOOL_PRUNE_THRESHOLD_CHARS",
     "KOOKAI_DSH_TOOL_PRUNE_HEAD_CHARS",
     "KOOKAI_DSH_TOOL_PRUNE_TAIL_CHARS",
+    "KOOKAI_DSH_SPILL_MAX_INLINE_TOKENS",
+    "KOOKAI_DSH_LITE_HARNESS",
 )
 # Every DGX 1214 setting participates in .env hot reload, including any future
 # KOOKAI_DGX1214_* key (connection, DSH overrides, tunnel tuning).
@@ -333,7 +335,9 @@ from dsh_backend import (
     classify_dsh_progress_line,
     dsh_patch_file,
     dsh_session_id,
+    is_degenerate_repetition,
     is_dsh_available,
+    is_dsh_max_tokens_result,
     make_dsh_conversation_id,
     parse_dsh_stream_json,
     resolve_dsh_executable,
@@ -434,6 +438,11 @@ def _configured_project_roots() -> tuple[str, ...]:
 
 
 PROJECTS_ROOTS = _configured_project_roots()
+CUSTOM_PROJECTS_FILE = os.environ.get(
+    "KOOKAI_CUSTOM_PROJECTS_FILE",
+    os.path.join(ANTIGRAVITY_DATA_DIR, "custom_projects.json"),
+)
+custom_projects_lock = threading.Lock()
 BUILTIN_MODEL_CATALOG_PATH = os.path.join(
     APP_DIR,
     "model_catalog.json",
@@ -459,6 +468,11 @@ def resolve_writable_model_catalog_path() -> str:
     return MODEL_CATALOG_PATH
 
 
+_skip_local_discovery_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_skip_local_discovery_var", default=False
+)
+
+
 def load_runtime_model_catalog() -> dict:
     catalog_path = (
         MODEL_CATALOG_PATH
@@ -468,11 +482,14 @@ def load_runtime_model_catalog() -> dict:
     catalog = load_model_catalog(catalog_path)
     # Local inventory is host-specific and refreshed without persisting it.
     reload_local_env_if_changed()
-    # Both local endpoints stay under provider "local" so existing clients and
-    # provider failover semantics keep working; local_endpoint picks the route.
-    local_models = list(discover_local_models() or ())
-    local_models.extend(discover_dgx1214_models() or ())
-    local_models.extend(discover_veltraqwen4_models() or ())
+    if _skip_local_discovery_var.get():
+        local_models = []
+    else:
+        # Both local endpoints stay under provider "local" so existing clients and
+        # provider failover semantics keep working; local_endpoint picks the route.
+        local_models = list(discover_local_models() or ())
+        local_models.extend(discover_dgx1214_models() or ())
+        local_models.extend(discover_veltraqwen4_models() or ())
     catalog["models"] = [m for m in catalog["models"] if m["provider"] != "local"] + local_models
     configure_codex_catalog(catalog["models"])
     configure_claude_catalog(catalog["models"])
@@ -862,6 +879,11 @@ class PairRequest(BaseModel):
 
 class CreateProjectRequest(BaseModel):
     name: str
+
+
+class AddProjectFolderRequest(BaseModel):
+    path: str
+    name: Optional[str] = None
 
 
 MODEL_CATALOG_REFRESH_SECONDS = 60
@@ -1422,10 +1444,13 @@ async def get_models(
     except Exception:
         sync_status = "failed"
 
+    skip_token = _skip_local_discovery_var.set(not include_local)
     try:
         catalog = await asyncio.to_thread(load_runtime_model_catalog)
     except ModelCatalogError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        _skip_local_discovery_var.reset(skip_token)
     # Older clients reject an unknown provider for the entire catalog.
     if not include_local:
         catalog["models"] = [m for m in catalog["models"] if m["provider"] != "local"]
@@ -1488,7 +1513,7 @@ class ChatRequest(BaseModel):
     provider: Optional[str] = None
     effort: Optional[str] = "Medium"
     speed: Optional[str] = "Standard"
-    thinking: Optional[bool] = True
+    thinking: Optional[bool] = None
     profile_id: Optional[str] = None
 
 
@@ -1517,6 +1542,32 @@ def verify_chat_model_request(request: ChatRequest) -> None:
 # Temp UUID to actual conversation ID mapping
 convo_id_mapping = {}
 convo_id_mapping_lock = threading.RLock()
+local_affinity_keys: dict[str, str] = {}
+
+
+def _resolve_local_affinity_key(*candidate_ids: Optional[str]) -> str:
+    with convo_id_mapping_lock:
+        for cid in candidate_ids:
+            clean = str(cid or "").strip()
+            if clean and clean in local_affinity_keys:
+                return local_affinity_keys[clean]
+        for cid in candidate_ids:
+            clean = str(cid or "").strip()
+            if clean:
+                local_affinity_keys[clean] = clean
+                return clean
+    return ""
+
+
+def _bind_local_affinity_key(new_cid: Optional[str], affinity_key: str) -> None:
+    clean_new = str(new_cid or "").strip()
+    clean_key = str(affinity_key or "").strip()
+    if not clean_new or not clean_key:
+        return
+    with convo_id_mapping_lock:
+        if len(local_affinity_keys) > 4096:
+            local_affinity_keys.clear()
+        local_affinity_keys[clean_new] = clean_key
 
 # In-memory session message cache (stores active tab sessions)
 in_memory_chats = {}
@@ -1726,7 +1777,7 @@ class BatchChatTaskRequest(BaseModel):
     provider: Optional[str] = None
     effort: Optional[str] = "Medium"
     speed: Optional[str] = "Standard"
-    thinking: Optional[bool] = True
+    thinking: Optional[bool] = None
     profile_id: Optional[str] = None
     conversation_ids: Optional[dict[str, str]] = None
 
@@ -2743,9 +2794,62 @@ IGNORED_SYSTEM_DIRS = {
 }
 
 
-# Helper: Get projects from explicitly configured workspace roots.
-def get_desktop_projects():
-    projects = []
+def _load_custom_projects() -> list[dict[str, str]]:
+    with custom_projects_lock:
+        if not CUSTOM_PROJECTS_FILE or not os.path.isfile(CUSTOM_PROJECTS_FILE):
+            return []
+        try:
+            with open(CUSTOM_PROJECTS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            logging.warning(f"Failed to read custom projects file {CUSTOM_PROJECTS_FILE}: {e}")
+            return []
+
+    raw_items = data.get("projects") if isinstance(data, dict) else data
+    if not isinstance(raw_items, list):
+        return []
+
+    valid: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    seen_realpaths: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw_name = item.get("name")
+        raw_path = item.get("path")
+        if not isinstance(raw_name, str) or not isinstance(raw_path, str):
+            continue
+        name = raw_name.strip()
+        path = os.path.abspath(os.path.expanduser(os.path.expandvars(raw_path.strip())))
+        if not name or not path or not os.path.isdir(path):
+            continue
+        try:
+            rp = os.path.normcase(os.path.realpath(path))
+        except OSError:
+            continue
+        if name.casefold() in seen_names or rp in seen_realpaths:
+            continue
+        seen_names.add(name.casefold())
+        seen_realpaths.add(rp)
+        valid.append({"name": name, "path": path})
+    return valid
+
+
+def _save_custom_projects(entries: list[dict[str, str]]) -> None:
+    with custom_projects_lock:
+        parent = os.path.dirname(CUSTOM_PROJECTS_FILE)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{CUSTOM_PROJECTS_FILE}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump({"projects": entries}, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, CUSTOM_PROJECTS_FILE)
+
+
+def _discover_root_project_entries() -> list[tuple[str, str]]:
+    """Return list of (display_name, full_path) for directories inside PROJECTS_ROOTS."""
+    found: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
     for project_root in PROJECTS_ROOTS:
         if not os.path.isdir(project_root):
             logging.warning(f"Configured project root does not exist: {project_root}")
@@ -2770,11 +2874,133 @@ def get_desktop_projects():
                     == root_realpath
                 ):
                     cleaned = clean_project_name(entry)
-                    if cleaned not in projects:
-                        projects.append(cleaned)
+                    if cleaned not in seen_names:
+                        seen_names.add(cleaned)
+                        found.append((cleaned, full_path))
             except (OSError, ValueError) as e:
                 logging.warning(f"Skipping unreadable or unresolvable project entry {entry!r} in {project_root}: {e}")
                 continue
+    return found
+
+
+def add_custom_project_folder(
+    folder_path: str, custom_name: Optional[str] = None
+) -> tuple[str, str]:
+    raw = (folder_path or "").strip().strip('"').strip("'")
+    if not raw:
+        raise ValueError("Folder path is required")
+    if "\x00" in raw:
+        raise ValueError("Invalid folder path")
+
+    abs_path = os.path.abspath(os.path.expanduser(os.path.expandvars(raw)))
+    if not os.path.isdir(abs_path):
+        raise FileNotFoundError(f"Folder does not exist: {abs_path}")
+
+    target_realpath = os.path.normcase(os.path.realpath(abs_path))
+
+    # If already discovered under PROJECTS_ROOTS, return the existing project gracefully.
+    root_entries = _discover_root_project_entries()
+    for proj_name, proj_path in root_entries:
+        try:
+            if os.path.normcase(os.path.realpath(proj_path)) == target_realpath:
+                return proj_name, proj_path
+        except OSError:
+            continue
+
+    custom_entries = _load_custom_projects()
+    for entry in custom_entries:
+        try:
+            if os.path.normcase(os.path.realpath(entry["path"])) == target_realpath:
+                return entry["name"], entry["path"]
+        except OSError:
+            continue
+
+    existing_names = {name.casefold() for name, _ in root_entries} | {
+        entry["name"].casefold() for entry in custom_entries
+    }
+
+    if custom_name and custom_name.strip():
+        display_name = clean_project_name(validate_new_project_name(custom_name))
+        if display_name.casefold() in existing_names:
+            raise FileExistsError(f"A project named {display_name!r} already exists")
+    else:
+        trimmed = abs_path.rstrip("\\/")
+        base = os.path.basename(trimmed)
+        if not base:
+            # e.g. drive root "C:" or "/"
+            drive_label = trimmed.replace(":", "").strip()
+            base = f"Drive_{drive_label}" if drive_label else "Root"
+        base = clean_project_name(base)
+        display_name = base
+        counter = 2
+        while display_name.casefold() in existing_names:
+            display_name = f"{base} ({counter})"
+            counter += 1
+
+    custom_entries.append({"name": display_name, "path": abs_path})
+    _save_custom_projects(custom_entries)
+    return display_name, abs_path
+
+
+def remove_custom_project_folder(project_name: str) -> bool:
+    target = (project_name or "").strip()
+    if not target:
+        return False
+    custom_entries = _load_custom_projects()
+    remaining = [
+        entry for entry in custom_entries if entry["name"].casefold() != target.casefold()
+    ]
+    if len(remaining) == len(custom_entries):
+        return False
+    _save_custom_projects(remaining)
+    return True
+
+
+def _open_native_folder_dialog(initial_dir: Optional[str] = None) -> Optional[str]:
+    """Open an OS native folder picker dialog in a short-lived subprocess."""
+    script = (
+        "import sys, tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "try:\n"
+        "    root.attributes('-topmost', True)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "init_dir = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None\n"
+        "opts = {'title': 'Select Workspace Folder'}\n"
+        "if init_dir:\n"
+        "    opts['initialdir'] = init_dir\n"
+        "selected = filedialog.askdirectory(**opts)\n"
+        "root.destroy()\n"
+        "if selected:\n"
+        "    sys.stdout.write(selected)\n"
+    )
+    init_arg = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else ""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, init_arg],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        raise RuntimeError(err or "Native folder picker failed to open")
+    selected = (proc.stdout or "").strip()
+    return os.path.normpath(selected) if selected else None
+
+
+# Helper: Get projects from explicitly configured workspace roots + custom added folders.
+def get_desktop_projects():
+    projects = [name for name, _ in _discover_root_project_entries()]
+    seen_lower = {p.casefold() for p in projects}
+    for entry in _load_custom_projects():
+        name = entry["name"]
+        if name.casefold() not in seen_lower:
+            projects.append(name)
+            seen_lower.add(name.casefold())
     return projects
 
 
@@ -2807,6 +3033,10 @@ def resolve_project_directory(project_id: str) -> str:
                         return full_path
             except (OSError, ValueError):
                 continue
+
+    for entry in _load_custom_projects():
+        if entry["name"] == project_id and os.path.isdir(entry["path"]):
+            return entry["path"]
 
     # Safe fallback specifically for default 'agy' project ID from mobile app
     if project_id == "agy":
@@ -3603,6 +3833,106 @@ def run_agy_command(cmd, cwd_path, timeout=AGY_CLI_TIMEOUT, progress_callback=No
         profile_id=profile_id,
     )
 
+ATTACHED_IMAGE_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".bmp",
+    ".heic",
+    ".heif",
+    ".avif",
+    ".tif",
+    ".tiff",
+    ".svg",
+}
+DIRECT_VISION_RASTER_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+_DIRECT_VISION_MIME_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+_HISTORY_FILE_IMAGE_MD_RE = re.compile(r"!\[Attached Image\]\((file://[^)\s]+)\)")
+
+
+def _collect_media_dirs(
+    media_paths: Optional[List[str]],
+    exclude_dir: Optional[str] = None,
+) -> List[str]:
+    """Return unique existing parent directories for attached media files."""
+    excluded_key = os.path.normcase(os.path.abspath(exclude_dir)) if exclude_dir else ""
+    seen: set[str] = set()
+    dirs: List[str] = []
+    for raw_path in media_paths or ():
+        clean = str(raw_path or "").strip()
+        if not clean:
+            continue
+        abs_path = os.path.abspath(clean)
+        parent_dir = os.path.dirname(abs_path)
+        if not parent_dir or not os.path.isdir(parent_dir):
+            continue
+        norm_key = os.path.normcase(parent_dir)
+        if norm_key == excluded_key or norm_key in seen:
+            continue
+        seen.add(norm_key)
+        dirs.append(parent_dir)
+    return dirs
+
+
+def _sanitize_agy_history_media_markdown(text: str) -> tuple[str, List[str]]:
+    """Rewrite ``![Attached Image](file:///...)`` in synthesized history into plain paths.
+
+    ``agy --print`` terminates with an error when ``file://`` image Markdown appears in
+    its non-interactive prompt. Converting prior image links into plain filesystem tags
+    keeps non-continued/failover ``agy`` turns crash-free while preserving image paths.
+    """
+    if not text or "file://" not in text:
+        return text, []
+    extracted: List[str] = []
+
+    def _replace(match: re.Match) -> str:
+        raw_uri = match.group(1)
+        local_path = _strip_file_uri_prefix(urllib.parse.unquote(raw_uri))
+        if local_path:
+            norm_path = os.path.normpath(local_path)
+            extracted.append(norm_path)
+            return f"[Attached Image File: {norm_path}]"
+        return "[Attached Image]"
+
+    return _HISTORY_FILE_IMAGE_MD_RE.sub(_replace, text), extracted
+
+
+def _build_local_direct_multimodal_content(message: str, image_paths: List[str]) -> List[dict]:
+    """Encode local raster images into OpenAI-compatible ``image_url`` blocks for direct vision."""
+    import base64
+
+    blocks: List[dict] = []
+    text_part = (message or "").strip() or "Please inspect and analyze the attached image(s)."
+    blocks.append({"type": "text", "text": text_part})
+    image_count = 0
+    for raw_path in image_paths:
+        clean = str(raw_path or "").strip()
+        if not clean:
+            continue
+        ext = os.path.splitext(clean)[1].lower()
+        if ext not in DIRECT_VISION_RASTER_EXTENSIONS or not os.path.isfile(clean):
+            raise ValueError(
+                f"Direct local vision supports existing PNG/JPEG/WEBP/GIF/BMP images (got '{os.path.basename(clean)}')"
+            )
+        mime = _DIRECT_VISION_MIME_BY_EXT.get(ext, "image/png")
+        with open(clean, "rb") as img_file:
+            encoded = base64.b64encode(img_file.read()).decode("ascii")
+        blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+        image_count += 1
+    if image_count == 0:
+        raise ValueError("No readable image files were found for local vision completion")
+    return blocks
+
+
 def run_agy_cli(
     message: str,
     model_ui_name: str,
@@ -3611,6 +3941,7 @@ def run_agy_cli(
     workspace: str = "agy",
     progress_callback=None,
     profile_id: Optional[str] = None,
+    image_paths: Optional[List[str]] = None,
 ):
     mapped_model = map_model_name(model_ui_name)
     project_id = clean_project_name(workspace or "agy")
@@ -3683,6 +4014,7 @@ def run_agy_cli(
             use_continue = False
 
     history_context = ""
+    history_media_paths: List[str] = []
     if not use_continue:
         prior_messages = in_memory_chats.get(actual_cid) or in_memory_chats.get(conversation_id)
         if not prior_messages:
@@ -3695,6 +4027,9 @@ def run_agy_cli(
                 role = "User" if msg.get("role") == "user" else "Assistant"
                 c = (msg.get("content") or "").strip()
                 if c:
+                    c, extracted_paths = _sanitize_agy_history_media_markdown(c)
+                    if extracted_paths:
+                        history_media_paths.extend(extracted_paths)
                     history_lines.append(f"[{role}]: {c}")
             if history_lines:
                 history_context = (
@@ -3723,6 +4058,11 @@ def run_agy_cli(
         "--project", project_id,
         "--add-dir", cwd_path
     ]
+    for extra_dir in _collect_media_dirs(
+        [*(image_paths or ()), *history_media_paths],
+        exclude_dir=cwd_path,
+    ):
+        cmd.extend(["--add-dir", extra_dir])
     
     # Apply local sandbox constraint
     if target.lower() in ["local", "local sandbox", "sandbox"]:
@@ -4145,6 +4485,10 @@ def run_codex_cli(
         resolved_cid = make_codex_conversation_id(session_id) if session_id else actual_cid
         if resolved_cid != conversation_id:
             convo_id_mapping[mapping_key] = resolved_cid
+        _bind_local_affinity_key(
+            resolved_cid,
+            _resolve_local_affinity_key(actual_cid, conversation_id),
+        )
 
         if result.returncode == 0 and parsed["final_message"]:
             record_turn_metrics(
@@ -4199,6 +4543,7 @@ def run_claude_cli(
     thinking: bool = True,
     progress_callback=None,
     profile_id: Optional[str] = None,
+    image_paths: Optional[List[str]] = None,
 ):
     project_id = clean_project_name(workspace or "agy")
     cwd_path = resolve_project_directory(project_id)
@@ -4229,6 +4574,7 @@ def run_claude_cli(
             if parsed_line.get("usage"):
                 stream_result["usage"] = parsed_line["usage"]
 
+        media_dirs = _collect_media_dirs(image_paths, exclude_dir=cwd_path)
         cmd = build_claude_command(
             claude_path=resolve_claude_executable(),
             prompt=message_with_context,
@@ -4236,6 +4582,7 @@ def run_claude_cli(
             effort=effort_display,
             target=target,
             conversation_id=run_conversation_id,
+            **({"add_dirs": media_dirs} if media_dirs else {}),
         )
         logging.info(
             "Executing Claude CLI in %s with model=%s effort=%s thinking=%s target=%s resume=%s profile=%s",
@@ -4309,6 +4656,10 @@ def run_claude_cli(
         resolved_cid = make_claude_conversation_id(session_id) if session_id else actual_cid
         if resolved_cid != conversation_id:
             convo_id_mapping[mapping_key] = resolved_cid
+        _bind_local_affinity_key(
+            resolved_cid,
+            _resolve_local_affinity_key(actual_cid, conversation_id),
+        )
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
             record_turn_metrics(
@@ -4443,6 +4794,10 @@ def run_kimi_cli(
         resolved_cid = make_kimi_conversation_id(session_id) if session_id else actual_cid
         if resolved_cid != conversation_id:
             convo_id_mapping[mapping_key] = resolved_cid
+        _bind_local_affinity_key(
+            resolved_cid,
+            _resolve_local_affinity_key(actual_cid, conversation_id),
+        )
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
             record_turn_metrics(
@@ -4580,6 +4935,10 @@ def run_grok_cli(
         resolved_cid = make_grok_conversation_id(session_id) if session_id else actual_cid
         if resolved_cid != conversation_id:
             convo_id_mapping[mapping_key] = resolved_cid
+        _bind_local_affinity_key(
+            resolved_cid,
+            _resolve_local_affinity_key(actual_cid, conversation_id),
+        )
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
             record_turn_metrics(
@@ -4717,6 +5076,10 @@ def run_muse_cli(
         resolved_cid = make_muse_conversation_id(session_id) if session_id else actual_cid
         if resolved_cid != conversation_id:
             convo_id_mapping[mapping_key] = resolved_cid
+        _bind_local_affinity_key(
+            resolved_cid,
+            _resolve_local_affinity_key(actual_cid, conversation_id),
+        )
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
             record_turn_metrics(
@@ -4851,6 +5214,10 @@ def run_deepseek_cli(
         resolved_cid = make_deepseek_conversation_id(session_id) if session_id else actual_cid
         if resolved_cid != conversation_id:
             convo_id_mapping[mapping_key] = resolved_cid
+        _bind_local_affinity_key(
+            resolved_cid,
+            _resolve_local_affinity_key(actual_cid, conversation_id),
+        )
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
             record_turn_metrics(
@@ -4950,6 +5317,10 @@ def run_zai_cli(
         resolved_cid = make_zai_conversation_id(session_id) if session_id else actual_cid
         if resolved_cid != conversation_id:
             convo_id_mapping[mapping_key] = resolved_cid
+        _bind_local_affinity_key(
+            resolved_cid,
+            _resolve_local_affinity_key(actual_cid, conversation_id),
+        )
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
             record_turn_metrics(
                 _build_cli_turn_metrics(parsed.get("usage"), parsed.get("wall_s", 0.0))
@@ -5008,39 +5379,77 @@ def is_provider_available(prov: str) -> bool:
     return False
 
 
+def _hydrate_in_memory_chat_if_needed(actual_cid: str, original_cid: str = "") -> list:
+    """Ensure in_memory_chats[actual_cid] is populated from canonical storage before rotation."""
+    with in_memory_chats_lock:
+        if actual_cid and actual_cid in in_memory_chats:
+            return list(in_memory_chats[actual_cid])
+        if original_cid and original_cid in in_memory_chats:
+            seeded = list(in_memory_chats[original_cid])
+            if actual_cid:
+                in_memory_chats[actual_cid] = list(seeded)
+            return seeded
+    record = (
+        (get_canonical_conversation(actual_cid) if actual_cid else None)
+        or (
+            get_canonical_conversation(original_cid)
+            if original_cid and original_cid != actual_cid
+            else None
+        )
+    )
+    prior = list((record or {}).get("messages", []))
+    if prior and actual_cid:
+        with in_memory_chats_lock:
+            if actual_cid not in in_memory_chats:
+                in_memory_chats[actual_cid] = list(prior)
+    return prior
+
+
 def _build_local_prompt_with_history(
     project_id: str,
     cwd_path: str,
     message: str,
     actual_cid: str,
     original_cid: str,
+    *,
+    max_chars: int = 24000,
 ) -> str:
-    prior = in_memory_chats.get(actual_cid)
-    if prior is None and original_cid and original_cid != actual_cid:
-        prior = in_memory_chats.get(original_cid)
-    if prior is None:
-        record = get_canonical_conversation(actual_cid) or (
-            get_canonical_conversation(original_cid)
-            if original_cid and original_cid != actual_cid
-            else None
-        )
-        prior = (record or {}).get("messages", [])
+    prior = _hydrate_in_memory_chat_if_needed(actual_cid, original_cid)
+
+    # Drop synthetic error/cancelled assistant bubbles together with their paired
+    # user prompt so failed turns (such as prior `max-tokens` CLI errors) never
+    # poison recovered local harness sessions.
+    cleaned_entries: list[str] = []
+    pending_user: Optional[str] = None
+    for item in prior or ():
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role == "user":
+            if isinstance(content, str) and content.strip():
+                pending_user = content.strip()
+            else:
+                pending_user = None
+        elif role == "assistant":
+            clean_assistant = _sanitize_local_assistant_history_content(content)
+            if clean_assistant is None:
+                pending_user = None
+                continue
+            if pending_user is not None:
+                cleaned_entries.append(f"[User]: {pending_user}")
+                pending_user = None
+            cleaned_entries.append(f"[Assistant]: {clean_assistant}")
 
     selected_lines: list[str] = []
     total_chars = 0
-    max_chars = 24000
-    for item in reversed((prior or [])[-20:]):
-        role = item.get("role")
-        content = item.get("content")
-        if role not in {"user", "assistant"} or not isinstance(content, str) or not content.strip():
-            continue
-        label = "User" if role == "user" else "Assistant"
-        entry = f"[{label}]: {content.strip()}"
-        if total_chars + len(entry) > max_chars and selected_lines:
-            break
-        selected_lines.append(entry)
-        total_chars += len(entry)
-    selected_lines.reverse()
+    if max_chars > 0:
+        for entry in reversed(cleaned_entries[-20:]):
+            if total_chars + len(entry) > max_chars and selected_lines:
+                break
+            selected_lines.append(entry)
+            total_chars += len(entry)
+        selected_lines.reverse()
 
     history_block = ""
     if selected_lines:
@@ -5131,6 +5540,20 @@ def resolve_local_connection(model: dict) -> tuple[str, str]:
     )
 
 
+class _DshDegenerateMaxTokensError(RuntimeError):
+    """Internal signal that a fresh DSH turn hit a degenerate `max-tokens` repetition loop."""
+
+    def __init__(self, resolved_cid: str):
+        super().__init__("DeepSeek Harness hit max-tokens repetition loop")
+        self.resolved_cid = resolved_cid
+
+
+DSH_MAX_TOKENS_TRUNCATION_NOTE = (
+    "\n\n*(Note: Response reached the local model's per-turn token limit; "
+    "send a follow-up message to continue.)*"
+)
+
+
 def _run_local_harness_session(
     *,
     cli_id: str,
@@ -5148,6 +5571,8 @@ def _run_local_harness_session(
     fresh_session_notice: str,
     execute_fn,
     progress_callback=None,
+    history_max_chars: int = 24000,
+    allow_direct_fallback_on_degenerate_max_tokens: bool = False,
 ):
     base_prompt = (
         f"Selected project/workspace: {project_id}\n"
@@ -5155,28 +5580,101 @@ def _run_local_harness_session(
         f"User message:\n{message}"
     )
     try:
-        if get_session_id(actual_cid):
+        resumed_existing = bool(get_session_id(actual_cid))
+        if resumed_existing:
+            _hydrate_in_memory_chat_if_needed(actual_cid, conversation_id)
             result, parsed = execute_fn(actual_cid, base_prompt)
         else:
             prompt_with_history = _build_local_prompt_with_history(
-                project_id, cwd_path, message, actual_cid, conversation_id
+                project_id,
+                cwd_path,
+                message,
+                actual_cid,
+                conversation_id,
+                max_chars=history_max_chars,
             )
             result, parsed = execute_fn(None, prompt_with_history)
 
         combined_error = _combine_cli_errors(result.stderr or "", parsed["errors"])
-        recoverable_resume_error = (
-            get_session_id(actual_cid)
-            and (result.returncode != 0 or not parsed["final_message"])
-            and any(phrase in combined_error.lower() for phrase in recoverable_phrases)
+        hit_dsh_max_tokens = (
+            cli_id == "dsh"
+            and result.returncode != 0
+            and is_dsh_max_tokens_result(parsed, result.stderr or "")
+        )
+        recoverable_resume_error = resumed_existing and (
+            (
+                (result.returncode != 0 or not parsed["final_message"])
+                and any(phrase in combined_error.lower() for phrase in recoverable_phrases)
+            )
+            or hit_dsh_max_tokens
         )
         if recoverable_resume_error:
             if progress_callback:
-                progress_callback("progress", fresh_session_notice)
+                notice = (
+                    "DeepSeek Harness session hit token limit; retrying in a fresh session..."
+                    if hit_dsh_max_tokens
+                    else fresh_session_notice
+                )
+                progress_callback("progress", notice)
             prompt_with_history = _build_local_prompt_with_history(
-                project_id, cwd_path, message, actual_cid, conversation_id
+                project_id,
+                cwd_path,
+                message,
+                actual_cid,
+                conversation_id,
+                max_chars=history_max_chars,
             )
             result, parsed = execute_fn(None, prompt_with_history)
             combined_error = _combine_cli_errors(result.stderr or "", parsed["errors"])
+            hit_dsh_max_tokens = (
+                cli_id == "dsh"
+                and result.returncode != 0
+                and is_dsh_max_tokens_result(parsed, result.stderr or "")
+            )
+
+        if hit_dsh_max_tokens:
+            # DSH commits the max-tokens output directly into its durable session log,
+            # which poisons future resumes with truncated/repeated text and exhausts
+            # small 32K context windows. Rotate to a clean non-DSH local ID so the
+            # next turn starts a fresh DSH session from KookAI's canonical history.
+            seeded_prior = _hydrate_in_memory_chat_if_needed(actual_cid, conversation_id)
+            rotated_cid = (
+                conversation_id
+                if (conversation_id and not get_session_id(conversation_id))
+                else ("local_" + uuid.uuid4().hex)
+            )
+            if rotated_cid != actual_cid:
+                with in_memory_chats_lock:
+                    existing = in_memory_chats.pop(actual_cid, None)
+                    base_history = existing if existing is not None else seeded_prior
+                    if base_history and rotated_cid not in in_memory_chats:
+                        in_memory_chats[rotated_cid] = list(base_history)
+            convo_id_mapping[mapping_key] = rotated_cid
+            _bind_local_affinity_key(
+                rotated_cid,
+                _resolve_local_affinity_key(actual_cid, conversation_id),
+            )
+            final_text = (parsed.get("final_message") or "").strip()
+            if final_text and not is_degenerate_repetition(final_text):
+                record_turn_metrics(
+                    _build_cli_turn_metrics(
+                        parsed.get("usage"),
+                        parsed.get("wall_s", 0.0),
+                        llm_duration_s=parsed.get("llm_s"),
+                    )
+                )
+                return final_text + DSH_MAX_TOKENS_TRUNCATION_NOTE, rotated_cid
+            if allow_direct_fallback_on_degenerate_max_tokens:
+                raise _DshDegenerateMaxTokensError(rotated_cid)
+            combined_error = (
+                "max-tokens: Local model hit the per-turn output token limit "
+                "(repetition loop or context window full). Shorten the prompt or start a new chat."
+            )
+            return (
+                f"⚠️ **{cli_label} CLI Error (Exit Code {result.returncode})**\n\n"
+                f"```\n{combined_error}\n```",
+                rotated_cid,
+            )
 
         session_id = parsed["session_id"]
         resolved_cid = (
@@ -5186,6 +5684,10 @@ def _run_local_harness_session(
         )
         if resolved_cid != conversation_id:
             convo_id_mapping[mapping_key] = resolved_cid
+        _bind_local_affinity_key(
+            resolved_cid,
+            _resolve_local_affinity_key(actual_cid, conversation_id),
+        )
 
         if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
             record_turn_metrics(
@@ -5203,7 +5705,7 @@ def _run_local_harness_session(
             f"```\n{error_message}\n```",
             resolved_cid,
         )
-    except AgentCommandCancelled:
+    except (AgentCommandCancelled, _DshDegenerateMaxTokensError):
         raise
     except subprocess.TimeoutExpired as exc:
         return cli_timeout_message(cli_id, exc), actual_cid
@@ -5224,6 +5726,7 @@ def run_qwen_local_cli(
     thinking: bool = False,
     progress_callback=None,
     cancel_event=None,
+    image_paths: Optional[List[str]] = None,
 ):
     project_id = clean_project_name(workspace or "agy")
     cwd_path = resolve_project_directory(project_id)
@@ -5252,6 +5755,7 @@ def run_qwen_local_cli(
             if parsed_line.get("usage"):
                 stream_result["usage"] = parsed_line["usage"]
 
+        media_dirs = _collect_media_dirs(image_paths, exclude_dir=cwd_path)
         cmd = build_qwen_command(
             resolve_qwen_executable(),
             prompt_text,
@@ -5259,6 +5763,7 @@ def run_qwen_local_cli(
             url,
             target=target,
             conversation_id=run_conversation_id,
+            **({"add_dirs": media_dirs} if media_dirs else {}),
         )
         env = build_qwen_environment(url, raw_model_id, api_key=api_key)
         logging.info(
@@ -5338,15 +5843,18 @@ def run_dsh_local_cli(
     mapping_key = f"local:{project_id}:{conversation_id}"
     actual_cid = convo_id_mapping.get(mapping_key, conversation_id)
 
+    stream_init = {
+        "session_id": None,
+        "final_message": "",
+        "stop_reason": None,
+        "errors": [],
+        "out_tokens": 0,
+        "in_tokens": 0,
+        "saw_in": False,
+    }
+
     def execute(run_conversation_id: Optional[str], prompt_text: str):
-        stream_result = {
-            "session_id": None,
-            "final_message": "",
-            "errors": [],
-            "out_tokens": 0,
-            "in_tokens": 0,
-            "saw_in": False,
-        }
+        stream_result = dict(stream_init, errors=[])
         step_timing = {"step_t0": None, "llm_done": None, "llm_s": 0.0}
         classify_progress = _make_throttled_progress_classifier(
             classify_dsh_progress_line,
@@ -5385,6 +5893,8 @@ def run_dsh_local_cli(
                 stream_result["session_id"] = parsed_line["session_id"]
             if parsed_line["final_message"]:
                 stream_result["final_message"] = parsed_line["final_message"]
+            if parsed_line.get("stop_reason"):
+                stream_result["stop_reason"] = parsed_line["stop_reason"]
             for err in parsed_line["errors"]:
                 if err not in stream_result["errors"]:
                     stream_result["errors"].append(err)
@@ -5417,12 +5927,16 @@ def run_dsh_local_cli(
             bool(dsh_session_id(run_conversation_id)),
         )
         exec_t0 = time.monotonic()
+        affinity_sid = _resolve_local_affinity_key(
+            run_conversation_id, actual_cid, conversation_id
+        )
         with dsh_patch_file(
             url,
             raw_model_id,
             thinking=thinking_control,
             vision=vision_control,
             env=settings_env,
+            session_id=affinity_sid,
         ) as patch_path:
             media_dirs = [
                 os.path.dirname(os.path.abspath(p))
@@ -5458,6 +5972,7 @@ def run_dsh_local_cli(
         return result, {
             "session_id": stream_result["session_id"] or parsed["session_id"],
             "final_message": parsed["final_message"] or stream_result["final_message"],
+            "stop_reason": parsed.get("stop_reason") or stream_result["stop_reason"],
             "errors": parsed["errors"] or stream_result["errors"],
             "usage": usage,
             "wall_s": wall_s,
@@ -5483,10 +5998,15 @@ def run_dsh_local_cli(
             "cannot be adopted",
             "is live in this process",
             "must not be blank",
+            "agent-instructions",
         ),
         fresh_session_notice="DeepSeek Harness session was unavailable; starting a fresh session.",
         execute_fn=execute,
         progress_callback=progress_callback,
+        history_max_chars=_resolve_local_direct_history_max_chars(endpoint),
+        allow_direct_fallback_on_degenerate_max_tokens=(
+            endpoint == LOCAL_ENDPOINT_VELTRAQWEN4 and not image_paths
+        ),
     )
 
 
@@ -5499,6 +6019,7 @@ def run_claude_local_cli(
     thinking: bool = False,
     progress_callback=None,
     cancel_event=None,
+    image_paths: Optional[List[str]] = None,
 ):
     project_id = clean_project_name(workspace or "agy")
     cwd_path = resolve_project_directory(project_id)
@@ -5529,12 +6050,14 @@ def run_claude_local_cli(
                 stream_result["usage"] = parsed_line["usage"]
 
         claude_path = resolve_claude_executable()
+        media_dirs = _collect_media_dirs(image_paths, exclude_dir=cwd_path)
         cmd = build_local_claude_command(
             claude_path,
             prompt_text,
             raw_model_id,
             target=target,
             conversation_id=run_conversation_id,
+            **({"add_dirs": media_dirs} if media_dirs else {}),
         )
         thinking_control = thinking if model.get("capabilities", {}).get("thinking") else None
         env = build_local_claude_environment(
@@ -5747,19 +6270,33 @@ def run_local_llm(message, model_name, conversation_id, workspace,
             thinking=thinking,
             progress_callback=progress_callback,
             cancel_event=cancel_event,
+            **({"image_paths": image_paths} if image_paths else {}),
         )
     if use_local_harness and should_use_dsh_harness():
-        return run_dsh_local_cli(
-            message,
-            model,
-            conversation_id,
-            target=target,
-            workspace=workspace,
-            thinking=thinking,
-            image_paths=image_paths,
-            progress_callback=progress_callback,
-            cancel_event=cancel_event,
-        )
+        try:
+            return run_dsh_local_cli(
+                message,
+                model,
+                conversation_id,
+                target=target,
+                workspace=workspace,
+                thinking=thinking,
+                image_paths=image_paths,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+            )
+        except _DshDegenerateMaxTokensError as exc:
+            logging.warning(
+                "DSH hit degenerate max-tokens loop on %s (%s); falling back to direct local completion",
+                model.get("cli_model"),
+                endpoint,
+            )
+            if progress_callback:
+                progress_callback(
+                    "progress",
+                    "DeepSeek Harness hit a repetition loop; retrying via direct local chat...",
+                )
+            conversation_id = exc.resolved_cid or conversation_id
     if use_local_harness and should_use_qwen_harness():
         return run_qwen_local_cli(
             message,
@@ -5770,9 +6307,13 @@ def run_local_llm(message, model_name, conversation_id, workspace,
             thinking=thinking,
             progress_callback=progress_callback,
             cancel_event=cancel_event,
+            **({"image_paths": image_paths} if image_paths else {}),
         )
+    user_content: Any = message
     if image_paths:
-        raise ValueError("Local LLM currently supports text chat only; remove image attachments")
+        if not model.get("capabilities", {}).get("vision"):
+            raise ValueError("Local LLM currently supports text chat only; remove image attachments")
+        user_content = _build_local_direct_multimodal_content(message, image_paths)
     cid = conversation_id or "local_" + uuid.uuid4().hex
     with in_memory_chats_lock:
         prior = in_memory_chats.get(cid)
@@ -5790,13 +6331,20 @@ def run_local_llm(message, model_name, conversation_id, workspace,
                  "You are a local chat assistant. You have no tools or filesystem access. "
                  "Do not claim to read files or execute commands. Workspace: " + workspace}]
     messages.extend(history_messages)
-    messages.append({"role": "user", "content": message})
+    messages.append({"role": "user", "content": user_content})
     url, api_key = resolve_local_connection(model)
     clear_last_local_metrics()
     try:
-        reply = complete_local(model, messages, thinking=thinking,
-                               progress_callback=progress_callback, cancel_event=cancel_event,
-                               base_url=url, api_key=api_key)
+        reply = complete_local(
+            model,
+            messages,
+            thinking=thinking,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+            base_url=url,
+            api_key=api_key,
+            session_id=_resolve_local_affinity_key(cid, conversation_id),
+        )
     except LocalRequestCancelled as exc:
         raise AgentCommandCancelled(str(exc)) from exc
     record_turn_metrics(get_last_local_metrics())
@@ -5850,6 +6398,7 @@ def _invoke_provider_backend(
             thinking,
             progress_callback,
             profile_id=profile_id,
+            **({"image_paths": image_paths} if image_paths else {}),
         )
     elif prov == "kimi":
         return run_kimi_cli(
@@ -5912,6 +6461,7 @@ def _invoke_provider_backend(
             workspace,
             progress_callback,
             profile_id=profile_id,
+            **({"image_paths": image_paths} if image_paths else {}),
         )
 
 
@@ -6132,6 +6682,7 @@ async def get_projects(request: Request):
     projects = get_desktop_projects()
     return JSONResponse(content={
         "projects": projects,
+        "custom_projects": _load_custom_projects(),
         "projects_roots": list(PROJECTS_ROOTS),
         # Retained for older web clients that show a single diagnostic path.
         "workspace_dir": PROJECTS_ROOTS[0] if PROJECTS_ROOTS else None,
@@ -6162,8 +6713,76 @@ async def create_project(request: Request, project_request: CreateProjectRequest
             "project": project,
             "project_path": project_path,
             "projects": get_desktop_projects(),
+            "custom_projects": _load_custom_projects(),
         },
     )
+
+
+@app.post("/api/projects/add-folder", status_code=201)
+async def add_project_folder(request: Request, folder_request: AddProjectFolderRequest):
+    verify_authorization(request)
+    try:
+        project, project_path = add_custom_project_folder(
+            folder_request.path, folder_request.name
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        logging.error("Failed to add project folder: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save the selected folder",
+        ) from exc
+
+    return JSONResponse(
+        status_code=201,
+        content={
+            "status": "success",
+            "project": project,
+            "project_path": project_path,
+            "projects": get_desktop_projects(),
+            "custom_projects": _load_custom_projects(),
+        },
+    )
+
+
+@app.delete("/api/projects/custom/{project_name}")
+async def remove_project_folder(request: Request, project_name: str):
+    verify_authorization(request)
+    removed = remove_custom_project_folder(project_name)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Custom folder {project_name!r} not found")
+    return JSONResponse(
+        content={
+            "status": "success",
+            "projects": get_desktop_projects(),
+            "custom_projects": _load_custom_projects(),
+        }
+    )
+
+
+@app.post("/api/projects/browse")
+async def browse_project_folder(request: Request):
+    verify_authorization(request)
+    initial_dir = PROJECTS_ROOTS[0] if PROJECTS_ROOTS else None
+    try:
+        selected_path = await asyncio.to_thread(_open_native_folder_dialog, initial_dir)
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(status_code=408, detail="Folder picker timed out") from exc
+    except Exception as exc:
+        logging.error("Failed to open folder picker: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail="Could not open the folder picker on this host. Please type or paste the folder path manually.",
+        ) from exc
+
+    if not selected_path:
+        return JSONResponse(content={"status": "cancelled", "path": None})
+    return JSONResponse(content={"status": "selected", "path": selected_path})
 
 
 def _resolve_mapped_conversation_id(cid: str) -> str:
@@ -6456,7 +7075,19 @@ def _load_conversation_details_sync(cid: str, token: Optional[str]) -> dict:
 
     # Add virtual messages for pending media that have been uploaded but not yet sent in a prompt
     actual_cid = _resolve_mapped_conversation_id(cid)
-    pending_list = pending_media.get(actual_cid, [])
+    pending_candidate_keys = []
+    for cand in (actual_cid, lookup_cid, cid):
+        if not cand:
+            continue
+        for key in (cand, sanitize_conversation_id(cand)):
+            if key and key not in pending_candidate_keys:
+                pending_candidate_keys.append(key)
+    pending_list = []
+    with pending_media_lock:
+        for key in pending_candidate_keys:
+            for item in pending_media.get(key, []):
+                if item not in pending_list:
+                    pending_list.append(item)
     for p in pending_list:
         token_part = f"token={token}&" if token else ""
         filename = urllib.parse.quote(os.path.basename(p), safe="")
@@ -6573,7 +7204,10 @@ def _build_chat_response_inner(request: ChatRequest, progress_callback=None, can
     capabilities = model_entry["capabilities"]
     effort = request.effort or "Medium"
     speed = request.speed or "Standard"
-    thinking = request.thinking is not False and capabilities["thinking"]
+    if request.thinking is None:
+        thinking = (provider != "local") and capabilities["thinking"]
+    else:
+        thinking = bool(request.thinking) and capabilities["thinking"]
     if capabilities["thinking_required"]:
         thinking = True
     if provider == "codex":
@@ -6692,34 +7326,60 @@ def _build_chat_response_inner(request: ChatRequest, progress_callback=None, can
             logging.warning(f"Video processing failed for {video_source_found}: {v_err}")
             message += f"\n\n[Note: Video processing skipped or failed: {v_err}]"
 
-    # Filter attached_media so only actual image files are treated as image attachments
+    # Normalize and partition attached_media into image files vs other attached documents
+    attached_media = [os.path.normpath(p) for p in attached_media if p]
     image_media = [
         p for p in attached_media
-        if os.path.splitext(p)[1].lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".heic", ".heif"}
+        if os.path.splitext(p)[1].lower() in ATTACHED_IMAGE_EXTENSIONS
+    ]
+    other_media = [
+        p for p in attached_media
+        if p not in image_media
+        and not p.lower().endswith((".mp4", ".mov", ".mkv", ".webm"))
     ]
 
     if image_media:
-        # Cap image markdown snippets to max 5 to prevent CLI prompt length overflow
+        # Cap image markdown snippets to max 5 to prevent UI/prompt length overflow
         capped_images = image_media[:5]
         media_md = "\n".join([f"![Attached Image]({_to_local_file_uri(p)})" for p in capped_images])
-        user_visible_message = media_md + "\n\n" + message
-
-        if provider == "agy":
-            # agy CLI exits with "Agent execution terminated due to error" when
-            # its non-interactive prompt contains file:// image Markdown. Keep
-            # the markup for chat history/UI, but send the video transcript and
-            # frame summary as plain text to the CLI instead.
-            pass
-        else:
-            # Only add view_file instructions for non-video-frame images to avoid duplicating prompt_summary
-            non_frame_images = [p for p in capped_images if ".kookai_cache" not in p and "kookai-video-" not in p]
-            if non_frame_images:
-                media_instrs = "\n".join([f"[Attached Media File: {p}]\nPlease use your view_file tool to view/analyze this media file if needed." for p in non_frame_images])
-                message = user_visible_message + "\n\n" + media_instrs
-            else:
-                message = user_visible_message
+        user_visible_message = f"{media_md}\n\n{message}" if message else media_md
     else:
+        capped_images = []
         user_visible_message = message
+
+    # Never inject `![Attached Image](file:///...)` Markdown into the CLI prompt:
+    # `agy --print` terminates with an error on `file://` image Markdown (including
+    # when another provider fails over to `agy`). Instead, give every CLI explicit
+    # normalized filesystem paths + tool-reading instructions while keeping
+    # `user_visible_message` intact for UI bubbles and canonical history.
+    non_frame_images = [
+        p for p in capped_images
+        if ".kookai_cache" not in p and "kookai-video-" not in p
+    ]
+    capped_other_media = other_media[:5]
+    attachment_blocks: List[str] = []
+    for p in non_frame_images:
+        attachment_blocks.append(
+            f"[Attached Image File: {p}]\n"
+            "Please inspect/read this attached image file directly using your file-reading tool "
+            "(e.g., read_file / Read / view_file) before answering."
+        )
+    for p in capped_other_media:
+        attachment_blocks.append(
+            f"[Attached Media File: {p}]\n"
+            "Please inspect/read this attached file directly using your file-reading tool "
+            "(e.g., read_file / Read / view_file) before answering."
+        )
+
+    if (image_media or capped_other_media) and not message.strip():
+        base_cli_message = "Please inspect and analyze the attached file(s)."
+    else:
+        base_cli_message = message
+
+    if attachment_blocks:
+        message = f"{base_cli_message}\n\n" + "\n".join(attachment_blocks)
+    else:
+        message = base_cli_message
 
     if task_id:
         with chat_tasks_lock:
@@ -6730,7 +7390,7 @@ def _build_chat_response_inner(request: ChatRequest, progress_callback=None, can
     def execute_selected(prompt: str):
         if cancel_event and cancel_event.is_set():
             raise AgentCommandCancelled("Prompt execution was cancelled by user")
-        codex_images = image_media[:10]
+        attachment_paths = (image_media + other_media)[:10]
         cwd_path = resolve_workspace_dir_safely(workspace)
         
         # Inject workspace alignment preferences if present and not currently initiating a new grill prompt
@@ -6748,7 +7408,7 @@ def _build_chat_response_inner(request: ChatRequest, progress_callback=None, can
             effort,
             speed,
             thinking,
-            codex_images,
+            attachment_paths,
             progress_callback,
             cancel_event=cancel_event,
             task_id=task_id,
@@ -7760,16 +8420,14 @@ async def cancel_chat_task_by_body_endpoint(request: Request, body: Optional[Can
 
 @app.post("/api/upload-media")
 async def upload_media_endpoint(conversation_id: str, filename: str, request: Request):
-    with convo_id_mapping_lock:
-        actual_cid = convo_id_mapping.get(conversation_id, conversation_id)
-    actual_cid = sanitize_conversation_id(actual_cid)
+    actual_cid = sanitize_conversation_id(_resolve_mapped_conversation_id(conversation_id))
     # Default to antigravity brain folder, fallback to kookai / kookai-cli
-    folder = os.path.join(ANTIGRAVITY_CLI_DIR, f"brain/{actual_cid}")
+    folder = os.path.normpath(os.path.join(ANTIGRAVITY_CLI_DIR, "brain", actual_cid))
     try:
         if not os.path.exists(folder):
-            folder = os.path.join(ANTIGRAVITY_DATA_DIR, f"brain/{actual_cid}")
+            folder = os.path.normpath(os.path.join(ANTIGRAVITY_DATA_DIR, "brain", actual_cid))
             if not os.path.exists(folder):
-                folder = os.path.join(KOOKAI_CLI_DIR, f"brain/{actual_cid}")
+                folder = os.path.normpath(os.path.join(KOOKAI_CLI_DIR, "brain", actual_cid))
                 if not os.path.exists(folder):
                     os.makedirs(folder, exist_ok=True)
     except (OSError, ValueError) as e:
@@ -8901,6 +9559,7 @@ def is_allowed_media_path(path: str) -> Optional[str]:
         ANTIGRAVITY_CLI_DIR,
         KOOKAI_CLI_DIR,
         *PROJECTS_ROOTS,
+        *(entry["path"] for entry in _load_custom_projects()),
     ]
     # AiPassport artifacts are normally under the configured Desktop/project
     # roots. Keep media serving local and reject traversal/symlink escapes.

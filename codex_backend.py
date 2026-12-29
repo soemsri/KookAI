@@ -407,14 +407,20 @@ def build_codex_command(
     if effort_display == "Ultra":
         command += ["-c", "features.multi_agent=true"]
 
+    codex_image_exts = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+    filtered_images = [
+        path for path in (image_paths or [])
+        if path and os.path.splitext(path)[1].lower() in codex_image_exts
+    ]
+
     session_id = codex_session_id(conversation_id)
     if session_id:
         command += ["resume", session_id]
-        for path in image_paths or []:
+        for path in filtered_images:
             command += ["--image", path]
         command.append("-")
     else:
-        for path in image_paths or []:
+        for path in filtered_images:
             command += ["--image", path]
         command.append("-")
     return command

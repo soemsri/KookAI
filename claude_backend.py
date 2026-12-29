@@ -383,6 +383,7 @@ def build_local_claude_command(
     raw_model_id: str,
     target: str = "Sandbox",
     conversation_id: Optional[str] = None,
+    add_dirs: Optional[list[str]] = None,
 ) -> list[str]:
     """Build a headless Claude Code command for a Local LLM server (prompt on stdin)."""
     del prompt
@@ -398,6 +399,17 @@ def build_local_claude_command(
     session_id = local_claude_session_id(conversation_id)
     if session_id:
         command.extend(["--resume", session_id])
+    seen_dirs: set[str] = set()
+    for raw_dir in add_dirs or ():
+        clean_dir = str(raw_dir or "").strip()
+        if not clean_dir:
+            continue
+        norm_dir = os.path.abspath(clean_dir)
+        norm_key = os.path.normcase(norm_dir)
+        if norm_key in seen_dirs:
+            continue
+        seen_dirs.add(norm_key)
+        command.extend(["--add-dir", norm_dir])
     if (target or "Sandbox").strip().lower() in {"real", "unrestricted"}:
         command.append("--dangerously-skip-permissions")
     else:
@@ -440,6 +452,7 @@ def build_claude_command(
     effort: Optional[str] = "Medium",
     target: str = "Sandbox",
     conversation_id: Optional[str] = None,
+    add_dirs: Optional[list[str]] = None,
 ) -> list[str]:
     del prompt  # Prompts are deliberately sent over stdin, never argv.
     model_slug = claude_model_slug(model_name)
@@ -460,6 +473,18 @@ def build_claude_command(
     session_id = claude_session_id(conversation_id)
     if session_id:
         command.extend(["--resume", session_id])
+
+    seen_dirs: set[str] = set()
+    for raw_dir in add_dirs or ():
+        clean_dir = str(raw_dir or "").strip()
+        if not clean_dir:
+            continue
+        norm_dir = os.path.abspath(clean_dir)
+        norm_key = os.path.normcase(norm_dir)
+        if norm_key in seen_dirs:
+            continue
+        seen_dirs.add(norm_key)
+        command.extend(["--add-dir", norm_dir])
 
     if (target or "Sandbox").strip().lower() in {"real", "unrestricted"}:
         command.append("--dangerously-skip-permissions")

@@ -92,6 +92,7 @@ DSH_DEFAULTS: dict[str, str] = {
     "KOOKAI_DSH_RETRY_MAX_RETRIES": "2",
     "KOOKAI_DSH_MAX_REQUEST_IMAGE_BYTES": "41943040",
     "KOOKAI_DSH_MAX_REQUEST_IMAGES": "50",
+    "KOOKAI_DSH_LITE_HARNESS": "0",
 }
 
 _transport_lock = threading.RLock()

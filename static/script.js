@@ -96,13 +96,17 @@ document.addEventListener("DOMContentLoaded", () => {
   let currentCodexSpeed = "Standard";
   let currentClaudeEffort = "Medium";
   let currentClaudeThinking = true;
+  let currentLocalThinking = false;
   let currentTarget = "Sandbox";
   let currentThemeMode = "system";
   let activeConversationId = ""; // Current chat session ID
+  const pendingUploadedConvoIds = new Set(); // Conversations with uploaded media waiting to be sent
   let viewSessionEpoch = 0; // Monotonic counter invalidating stale async conversation loads
   let loadingConvoId = null; // Conversation ID currently fetching history
   let workspaceFiles = [];
   let projectsList = [];
+  let customProjectsMap = new Map();
+  let defaultWorkspaceRootDir = "";
   let conversationsList = [];
   let isRecording = false;
   let recognition = null;
@@ -192,6 +196,16 @@ document.addEventListener("DOMContentLoaded", () => {
     const entry = getCatalogModel(model);
     return entry?.provider === "local" && entry.capabilities?.thinking
       ? { effort: false, extra: false, thinkingRequired: false } : null;
+  }
+
+  function isLocalProviderModel(model) {
+    const entry = getCatalogModel(model);
+    if (entry) return entry.provider === "local";
+    return Boolean(localThinkingCapability(model));
+  }
+
+  function activeThinkingForModel(model) {
+    return isLocalProviderModel(model) ? currentLocalThinking : currentClaudeThinking;
   }
 
   function renderModelCatalog(payload) {
@@ -385,7 +399,9 @@ document.addEventListener("DOMContentLoaded", () => {
       currentCodexSpeed = "Standard";
     }
 
-    if (reasoningCapability?.thinkingRequired) currentClaudeThinking = true;
+    if (reasoningCapability?.thinkingRequired && !isLocalProviderModel(currentModel)) {
+      currentClaudeThinking = true;
+    }
     if (reasoningCapability && !reasoningCapability.extra && currentClaudeEffort === "Extra") {
       currentClaudeEffort = "High";
     }
@@ -411,7 +427,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     if (currentCodexSpeedText) {
       currentCodexSpeedText.textContent = reasoningCapability
-        ? (currentClaudeThinking ? "On" : "Off")
+        ? (activeThinkingForModel(currentModel) ? "On" : "Off")
         : currentCodexSpeed;
     }
     const effortLabel = codexEffortBtn?.querySelector(".codex-inline-label");
@@ -528,6 +544,7 @@ document.addEventListener("DOMContentLoaded", () => {
     localStorage.setItem("kookai_codex_speed", currentCodexSpeed);
     localStorage.setItem("kookai_claude_effort", currentClaudeEffort);
     localStorage.setItem("kookai_claude_thinking", currentClaudeThinking ? "true" : "false");
+    localStorage.setItem("kookai_local_thinking", currentLocalThinking ? "true" : "false");
     localStorage.setItem("kookai_target", currentTarget);
     localStorage.setItem("kookai_theme", currentThemeMode);
   }
@@ -541,6 +558,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const savedCodexSpeed = (localStorage.getItem("kookai_codex_speed") || localStorage.getItem("antigravity_codex_speed"));
     const savedClaudeEffort = localStorage.getItem("kookai_claude_effort");
     const savedClaudeThinking = localStorage.getItem("kookai_claude_thinking");
+    const savedLocalThinking = localStorage.getItem("kookai_local_thinking");
 
     if (savedWorkspace) {
       currentWorkspace = savedWorkspace;
@@ -558,6 +576,9 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     if (savedClaudeThinking === "true" || savedClaudeThinking === "false") {
       currentClaudeThinking = savedClaudeThinking === "true";
+    }
+    if (savedLocalThinking === "true" || savedLocalThinking === "false") {
+      currentLocalThinking = savedLocalThinking === "true";
     }
 
     if (savedModel && (!Object.keys(MODEL_CATALOG).length || MODEL_CATALOG[savedModel])) {
@@ -668,6 +689,14 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!projRes.ok) throw new Error(`Failed to load projects (${projRes.status})`);
       const projData = await projRes.json();
       projectsList = Array.isArray(projData.projects) ? projData.projects : [];
+      customProjectsMap = new Map();
+      if (Array.isArray(projData.custom_projects)) {
+        projData.custom_projects.forEach(entry => {
+          if (entry && typeof entry.name === "string" && typeof entry.path === "string") {
+            customProjectsMap.set(entry.name, entry.path);
+          }
+        });
+      }
       if (!projectsList.includes(currentWorkspace)) {
         currentWorkspace = projectsList[0] || "";
         if (headerProject) {
@@ -678,6 +707,7 @@ document.addEventListener("DOMContentLoaded", () => {
         headerProject.textContent = currentWorkspace;
       }
       if (projData.workspace_dir) {
+        defaultWorkspaceRootDir = projData.workspace_dir;
         const diagWorkspace = document.getElementById("diagWorkspace");
         if (diagWorkspace) {
           diagWorkspace.textContent = projData.workspace_dir;
@@ -862,27 +892,34 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!workspaceDropdown) return;
     const projects = Array.isArray(projectsList) ? projectsList : [];
     const allSelected = projects.length > 0 && projects.every(p => selectedBatchProjects.has(p));
+    const canEditWorkspaces = canUseProtectedWorkspaceApis();
 
     workspaceDropdown.innerHTML = `
       <div class="dropdown-header">Workspaces</div>
-      ${projects.length > 1 ? `
-        <div class="workspace-dropdown-toolbar">
-          <button type="button" class="workspace-mode-switch-btn ${multiProjectMode ? 'active' : ''}" data-ws-action="toggle-multi">
-            ${multiProjectMode ? '✓ Multi-Select On' : 'Multi-Select'}
-          </button>
-          ${multiProjectMode ? `
-            <button type="button" class="workspace-select-all-btn" data-ws-action="select-all">
-              ${allSelected ? 'Clear All' : 'Select All'}
+      <div class="workspace-dropdown-toolbar">
+        <div class="workspace-toolbar-left">
+          ${projects.length > 1 ? `
+            <button type="button" class="workspace-mode-switch-btn ${multiProjectMode ? 'active' : ''}" data-ws-action="toggle-multi">
+              ${multiProjectMode ? '✓ Multi-Select On' : 'Multi-Select'}
             </button>
+            ${multiProjectMode ? `
+              <button type="button" class="workspace-select-all-btn" data-ws-action="select-all">
+                ${allSelected ? 'Clear All' : 'Select All'}
+              </button>
+            ` : ''}
           ` : ''}
         </div>
-      ` : ''}
+        <button type="button" class="workspace-add-folder-btn" data-ws-action="add-folder" title="Add an existing folder or create a new project folder" ${canEditWorkspaces ? '' : 'disabled'}>
+          <svg viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" stroke-width="2.2" fill="none"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+          <span>Add Folder</span>
+        </button>
+      </div>
     `;
 
     if (projects.length === 0) {
       const item = document.createElement("div");
       item.className = "dropdown-item disabled";
-      item.innerHTML = `<span>${canUseProtectedWorkspaceApis() ? "No workspaces found" : "Sign in to load workspaces"}</span>`;
+      item.innerHTML = `<span>${canEditWorkspaces ? "No workspaces found" : "Sign in to load workspaces"}</span>`;
       workspaceDropdown.appendChild(item);
       return;
     }
@@ -891,14 +928,19 @@ document.addEventListener("DOMContentLoaded", () => {
       const runningCount = getRunningTasksForWorkspace(project).length;
       const isChecked = selectedBatchProjects.has(project);
       const isActive = multiProjectMode ? isChecked : (project === currentWorkspace);
+      const customPath = customProjectsMap.get(project);
       item.className = `dropdown-item ${isActive ? 'active' : ''}`;
       item.setAttribute("data-value", project);
+      if (customPath) {
+        item.setAttribute("title", customPath);
+      }
       item.innerHTML = `
         ${multiProjectMode
           ? `<span class="workspace-checkbox ${isChecked ? 'checked' : ''}">${isChecked ? '✓' : ''}</span>`
           : `<svg viewBox="0 0 24 24" class="icon-folder"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`}
         <span>${escapeHtml(project)}</span>
         ${runningCount > 0 ? `<small class="project-running-badge"><span class="task-spinner-dot"></span>${runningCount}</small>` : ""}
+        ${customPath && !multiProjectMode ? `<button type="button" class="workspace-custom-remove-btn" data-ws-remove="${escapeHtml(project)}" title="Remove folder from Workspaces (keeps files on disk)" aria-label="Remove ${escapeHtml(project)}">&times;</button>` : ""}
       `;
       workspaceDropdown.appendChild(item);
     });
@@ -965,7 +1007,11 @@ document.addEventListener("DOMContentLoaded", () => {
             currentCodexSpeed = data.speed;
           }
           if (data.thinking !== undefined) {
-            currentClaudeThinking = data.thinking !== false;
+            if (data.provider === "local" || isLocalProviderModel(data.model)) {
+              currentLocalThinking = data.thinking === true;
+            } else {
+              currentClaudeThinking = data.thinking !== false;
+            }
           }
           applyModelSelection(data.model, false);
         } else if (data.provider === "agy" && currentProvider !== "agy") {
@@ -1691,7 +1737,7 @@ document.addEventListener("DOMContentLoaded", () => {
           provider: currentProvider,
           effort: ["claude", "xai", "muse"].includes(currentProvider) ? currentClaudeEffort : currentCodexEffort,
           speed: currentCodexSpeed,
-          thinking: currentClaudeThinking,
+          thinking: currentProvider === "local" ? currentLocalThinking : currentClaudeThinking,
           workspaces: targetProjects,
           target: currentTarget,
         })
@@ -1734,10 +1780,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const requestConvoId = activeConversationId || generateUUID();
     activeConversationId = requestConvoId;
+    const hadPendingUpload = pendingUploadedConvoIds.delete(requestConvoId);
     const requestWorkspace = currentWorkspace || "agy";
     const pendingKey = `pending_${generateUUID()}`;
 
-    appendMessage("user", message);
+    if (message || !hadPendingUpload) {
+      appendMessage("user", message);
+    }
     const typingIndicator = appendTypingIndicator();
 
     activeTasksMap.set(pendingKey, {
@@ -1769,7 +1818,7 @@ document.addEventListener("DOMContentLoaded", () => {
           provider: currentProvider,
           effort: ["claude", "xai", "muse"].includes(currentProvider) ? currentClaudeEffort : currentCodexEffort,
           speed: currentCodexSpeed,
-          thinking: currentClaudeThinking,
+          thinking: currentProvider === "local" ? currentLocalThinking : currentClaudeThinking,
           workspace: requestWorkspace,
           target: currentTarget,
           conversation_id: requestConvoId
@@ -1832,7 +1881,8 @@ document.addEventListener("DOMContentLoaded", () => {
   function sendMessage() {
     if (isCurrentViewLocked()) return;
     const message = promptTextarea.value.trim();
-    if (!message) return;
+    const hasPendingUpload = Boolean(activeConversationId && pendingUploadedConvoIds.has(activeConversationId));
+    if (!message && !hasPendingUpload) return;
 
     // Support inline `/multi projA,projB <prompt>` or `/multi` toggle
     if (message.toLowerCase() === "/multi") {
@@ -1877,7 +1927,9 @@ document.addEventListener("DOMContentLoaded", () => {
       if (targets.length === 1) {
         currentWorkspace = targets[0];
         if (headerProject) headerProject.textContent = currentWorkspace;
-        startNewConversation({ preserveMultiProject: true });
+        if (!hasPendingUpload) {
+          startNewConversation({ preserveMultiProject: true });
+        }
         sendDirectMessage(message);
       } else {
         sendBatchMessage(message, targets);
@@ -2583,7 +2635,11 @@ document.addEventListener("DOMContentLoaded", () => {
     if (["claude", "xai", "muse", "local"].includes(currentProvider)) {
       const reasoningCapability = CLAUDE_MODELS[currentModel] || XAI_MODELS[currentModel] || MUSE_MODELS[currentModel] || localThinkingCapability(currentModel);
       if (!reasoningCapability?.thinkingRequired) {
-        currentClaudeThinking = !currentClaudeThinking;
+        if (currentProvider === "local" || isLocalProviderModel(currentModel)) {
+          currentLocalThinking = !currentLocalThinking;
+        } else {
+          currentClaudeThinking = !currentClaudeThinking;
+        }
         updateCodexControls();
         saveAppPreferences();
       }
@@ -2610,6 +2666,16 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   workspaceDropdown.addEventListener("click", (e) => {
+    const removeBtn = e.target.closest("[data-ws-remove]");
+    if (removeBtn) {
+      e.stopPropagation();
+      const targetName = removeBtn.getAttribute("data-ws-remove");
+      if (targetName) {
+        void removeCustomWorkspaceFolder(targetName);
+      }
+      return;
+    }
+
     const actionBtn = e.target.closest("[data-ws-action]");
     if (actionBtn) {
       e.stopPropagation();
@@ -2625,6 +2691,9 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         renderMultiProjectTargetBar();
         renderWorkspaceDropdown();
+      } else if (action === "add-folder") {
+        workspaceDropdown.classList.add("hidden");
+        openAddFolderModal();
       }
       return;
     }
@@ -2732,31 +2801,39 @@ document.addEventListener("DOMContentLoaded", () => {
       mediaFileInput.value = "";
       return;
     }
-    const file = mediaFileInput.files[0];
+    const files = Array.from(mediaFileInput.files);
+    if (!activeConversationId) {
+      activeConversationId = generateUUID();
+    }
     const uploadConvoId = activeConversationId;
     const uploadWorkspace = currentWorkspace;
 
     try {
-      const response = await fetch(`/api/upload-media?conversation_id=${encodeURIComponent(uploadConvoId)}&filename=${encodeURIComponent(file.name)}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/octet-stream"
-        },
-        body: file
-      });
-      const res = await response.json();
-      if (response.status === 401) {
-        handleProtectedApiUnauthorized();
-        alert("Media upload from the web client is localhost-only. Open http://localhost:8080.");
-        return;
-      }
-      if (res.status === "success") {
-        // Reload conversation details only if the user is still viewing that conversation
-        if (activeConversationId === uploadConvoId) {
-          loadConversation(uploadConvoId, uploadWorkspace);
+      let uploadedAny = false;
+      for (const file of files) {
+        const response = await fetch(`/api/upload-media?conversation_id=${encodeURIComponent(uploadConvoId)}&filename=${encodeURIComponent(file.name)}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream"
+          },
+          body: file
+        });
+        const res = await response.json();
+        if (response.status === 401) {
+          handleProtectedApiUnauthorized();
+          alert("Media upload from the web client is localhost-only. Open http://localhost:8080.");
+          return;
         }
-      } else {
-        alert("Upload failed: " + res.detail);
+        if (res.status === "success") {
+          uploadedAny = true;
+          pendingUploadedConvoIds.add(uploadConvoId);
+        } else {
+          alert("Upload failed: " + res.detail);
+        }
+      }
+      if (uploadedAny && activeConversationId === uploadConvoId) {
+        // Reload conversation details only if the user is still viewing that conversation
+        loadConversation(uploadConvoId, uploadWorkspace);
       }
     } catch (err) {
       console.error("Upload error:", err);
@@ -3374,7 +3451,7 @@ document.addEventListener("DOMContentLoaded", () => {
     settingsCodexEffort.value = currentCodexEffort;
     settingsCodexSpeed.value = currentCodexSpeed;
     settingsClaudeEffort.value = currentClaudeEffort;
-    settingsClaudeThinking.value = currentClaudeThinking ? "On" : "Off";
+    settingsClaudeThinking.value = activeThinkingForModel(currentModel) ? "On" : "Off";
     updateCodexControls();
     settingsDefaultTarget.value = currentTarget;
     setThemeModeControl(currentThemeMode);
@@ -3404,9 +3481,11 @@ document.addEventListener("DOMContentLoaded", () => {
         : (xaiCapability ? "Grok Reasoning Effort" : "Claude Effort");
     }
     if (thinkingGroupLabel) {
-      thinkingGroupLabel.textContent = museCapability
-        ? "Muse Reasoning"
-        : (xaiCapability ? "Grok Reasoning" : "Claude Thinking");
+      thinkingGroupLabel.textContent = localThinkingCapability(settingsDefaultModel.value)
+        ? "Local Thinking"
+        : (museCapability
+          ? "Muse Reasoning"
+          : (xaiCapability ? "Grok Reasoning" : "Claude Thinking"));
     }
     document.getElementById("settingsCodexEffortGroup")?.classList.toggle("hidden", !capability);
     document.getElementById("settingsCodexSpeedGroup")?.classList.toggle("hidden", !capability);
@@ -3441,6 +3520,10 @@ document.addEventListener("DOMContentLoaded", () => {
     settingsClaudeThinking.querySelector('option[value="Off"]').disabled = Boolean(reasoningCapability?.thinkingRequired);
     if (reasoningCapability?.thinkingRequired) {
       settingsClaudeThinking.value = "On";
+    } else if (localThinkingCapability(settingsDefaultModel.value)) {
+      settingsClaudeThinking.value = currentLocalThinking ? "On" : "Off";
+    } else {
+      settingsClaudeThinking.value = currentClaudeThinking ? "On" : "Off";
     }
   });
 
@@ -3473,7 +3556,11 @@ document.addEventListener("DOMContentLoaded", () => {
     currentCodexEffort = settingsCodexEffort.value;
     currentCodexSpeed = settingsCodexSpeed.value;
     currentClaudeEffort = settingsClaudeEffort.value;
-    currentClaudeThinking = settingsClaudeThinking.value === "On";
+    if (isLocalProviderModel(settingsDefaultModel.value)) {
+      currentLocalThinking = settingsClaudeThinking.value === "On";
+    } else {
+      currentClaudeThinking = settingsClaudeThinking.value === "On";
+    }
     applyModelSelection(settingsDefaultModel.value);
 
     // Update active dropdown element highlight
@@ -3549,6 +3636,7 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   const USAGE_STATUS_LABELS = {
     ok: "Live",
+    local: "Unlimited",
     stale: "Last run",
     not_logged_in: "Not signed in",
     token_expired: "Sign-in expired",
@@ -3985,6 +4073,269 @@ document.addEventListener("DOMContentLoaded", () => {
       pairingModal.classList.add("hidden");
     });
   }
+
+  // --- Add Workspace Folder Modal Logic ---
+  const addFolderModal = document.getElementById("addFolderModal");
+  const closeAddFolderModalBtn = document.getElementById("closeAddFolderModalBtn");
+  const cancelAddFolderBtn = document.getElementById("cancelAddFolderBtn");
+  const submitAddFolderBtn = document.getElementById("submitAddFolderBtn");
+  const addFolderExistingPanel = document.getElementById("addFolderExistingPanel");
+  const addFolderCreatePanel = document.getElementById("addFolderCreatePanel");
+  const addFolderPathInput = document.getElementById("addFolderPathInput");
+  const addFolderAliasInput = document.getElementById("addFolderAliasInput");
+  const createFolderNameInput = document.getElementById("createFolderNameInput");
+  const browseFolderBtn = document.getElementById("browseFolderBtn");
+  const addFolderError = document.getElementById("addFolderError");
+  const addFolderRootHint = document.getElementById("addFolderRootHint");
+  const addFolderTabBtns = document.querySelectorAll("[data-add-folder-tab]");
+
+  let addFolderActiveTab = "existing";
+  let addFolderSubmitting = false;
+
+  function setAddFolderError(msg) {
+    if (!addFolderError) return;
+    if (!msg) {
+      addFolderError.textContent = "";
+      addFolderError.classList.add("hidden");
+    } else {
+      addFolderError.textContent = msg;
+      addFolderError.classList.remove("hidden");
+    }
+  }
+
+  function setAddFolderTab(tab) {
+    addFolderActiveTab = tab === "create" ? "create" : "existing";
+    setAddFolderError("");
+    addFolderTabBtns.forEach(btn => {
+      const isActive = btn.getAttribute("data-add-folder-tab") === addFolderActiveTab;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+    });
+    if (addFolderExistingPanel) {
+      addFolderExistingPanel.classList.toggle("hidden", addFolderActiveTab !== "existing");
+    }
+    if (addFolderCreatePanel) {
+      addFolderCreatePanel.classList.toggle("hidden", addFolderActiveTab !== "create");
+    }
+    if (submitAddFolderBtn) {
+      submitAddFolderBtn.textContent = addFolderActiveTab === "create" ? "Create Folder" : "Add Folder";
+    }
+    setTimeout(() => {
+      if (addFolderActiveTab === "create") {
+        createFolderNameInput?.focus();
+      } else {
+        addFolderPathInput?.focus();
+      }
+    }, 20);
+  }
+
+  function openAddFolderModal() {
+    if (!canUseProtectedWorkspaceApis()) {
+      handleProtectedApiUnauthorized();
+      return;
+    }
+    if (!addFolderModal) return;
+    if (addFolderPathInput) addFolderPathInput.value = "";
+    if (addFolderAliasInput) addFolderAliasInput.value = "";
+    if (createFolderNameInput) createFolderNameInput.value = "";
+    if (addFolderRootHint) {
+      addFolderRootHint.textContent = defaultWorkspaceRootDir || "workspace root";
+    }
+    setAddFolderError("");
+    addFolderModal.classList.remove("hidden");
+    setAddFolderTab("existing");
+  }
+
+  function closeAddFolderModal() {
+    if (!addFolderModal) return;
+    addFolderModal.classList.add("hidden");
+    setAddFolderError("");
+  }
+
+  function syncProjectsStateFromResponse(data) {
+    if (Array.isArray(data.projects)) {
+      projectsList = data.projects;
+    }
+    if (Array.isArray(data.custom_projects)) {
+      customProjectsMap = new Map();
+      data.custom_projects.forEach(entry => {
+        if (entry && typeof entry.name === "string" && typeof entry.path === "string") {
+          customProjectsMap.set(entry.name, entry.path);
+        }
+      });
+    }
+  }
+
+  async function submitAddFolderModal() {
+    if (addFolderSubmitting) return;
+    setAddFolderError("");
+
+    let endpoint = "/api/projects/add-folder";
+    let payload = {};
+    if (addFolderActiveTab === "create") {
+      const name = (createFolderNameInput?.value || "").trim();
+      if (!name) {
+        setAddFolderError("Please enter a folder name.");
+        createFolderNameInput?.focus();
+        return;
+      }
+      endpoint = "/api/projects";
+      payload = { name };
+    } else {
+      const folderPath = (addFolderPathInput?.value || "").trim();
+      const alias = (addFolderAliasInput?.value || "").trim();
+      if (!folderPath) {
+        setAddFolderError("Please enter a folder path or click Browse.");
+        addFolderPathInput?.focus();
+        return;
+      }
+      endpoint = "/api/projects/add-folder";
+      payload = { path: folderPath, name: alias || null };
+    }
+
+    addFolderSubmitting = true;
+    if (submitAddFolderBtn) {
+      submitAddFolderBtn.disabled = true;
+      submitAddFolderBtn.textContent = addFolderActiveTab === "create" ? "Creating…" : "Adding…";
+    }
+
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `Request failed (${res.status})`);
+      }
+
+      syncProjectsStateFromResponse(data);
+      const addedProject = typeof data.project === "string" ? data.project : "";
+      if (addedProject && !projectsList.includes(addedProject)) {
+        projectsList.push(addedProject);
+      }
+      if (addedProject) {
+        currentWorkspace = addedProject;
+        if (headerProject) headerProject.textContent = addedProject;
+        saveAppPreferences();
+        fetchWorkspaceFiles(addedProject);
+        startNewConversation();
+      }
+      renderProjectsTree();
+      renderWorkspaceDropdown();
+      closeAddFolderModal();
+      showKookaiToast(
+        addFolderActiveTab === "create"
+          ? `Created folder "${addedProject}"`
+          : `Added folder "${addedProject}"`
+      );
+    } catch (err) {
+      setAddFolderError(err?.message || "Could not add folder.");
+    } finally {
+      addFolderSubmitting = false;
+      if (submitAddFolderBtn) {
+        submitAddFolderBtn.disabled = false;
+        submitAddFolderBtn.textContent = addFolderActiveTab === "create" ? "Create Folder" : "Add Folder";
+      }
+    }
+  }
+
+  async function removeCustomWorkspaceFolder(projectName) {
+    if (!canUseProtectedWorkspaceApis()) {
+      handleProtectedApiUnauthorized();
+      return;
+    }
+    try {
+      const res = await fetch(`/api/projects/custom/${encodeURIComponent(projectName)}`, {
+        method: "DELETE",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `Failed to remove folder (${res.status})`);
+      }
+      syncProjectsStateFromResponse(data);
+      selectedBatchProjects.delete(projectName);
+      if (currentWorkspace === projectName) {
+        currentWorkspace = projectsList[0] || "";
+        if (headerProject) headerProject.textContent = currentWorkspace || "No workspace";
+        saveAppPreferences();
+        if (currentWorkspace) {
+          fetchWorkspaceFiles(currentWorkspace);
+        }
+      }
+      renderProjectsTree();
+      renderWorkspaceDropdown();
+      renderMultiProjectTargetBar();
+      showKookaiToast(`Removed "${projectName}" from Workspaces`);
+    } catch (err) {
+      showKookaiToast(err?.message || "Could not remove folder.");
+    }
+  }
+
+  addFolderTabBtns.forEach(btn => {
+    btn.addEventListener("click", () => {
+      setAddFolderTab(btn.getAttribute("data-add-folder-tab"));
+    });
+  });
+
+  if (browseFolderBtn) {
+    browseFolderBtn.addEventListener("click", async () => {
+      setAddFolderError("");
+      browseFolderBtn.disabled = true;
+      const origText = browseFolderBtn.textContent;
+      browseFolderBtn.textContent = "Opening…";
+      try {
+        const res = await fetch("/api/projects/browse", { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || `Failed to open folder picker (${res.status})`);
+        }
+        if (data.path && addFolderPathInput) {
+          addFolderPathInput.value = data.path;
+          addFolderPathInput.focus();
+        }
+      } catch (err) {
+        setAddFolderError(err?.message || "Could not open folder picker.");
+      } finally {
+        browseFolderBtn.disabled = false;
+        browseFolderBtn.textContent = origText;
+      }
+    });
+  }
+
+  if (submitAddFolderBtn) {
+    submitAddFolderBtn.addEventListener("click", () => {
+      void submitAddFolderModal();
+    });
+  }
+  if (closeAddFolderModalBtn) {
+    closeAddFolderModalBtn.addEventListener("click", closeAddFolderModal);
+  }
+  if (cancelAddFolderBtn) {
+    cancelAddFolderBtn.addEventListener("click", closeAddFolderModal);
+  }
+  if (addFolderModal) {
+    addFolderModal.addEventListener("click", (e) => {
+      if (e.target === addFolderModal) closeAddFolderModal();
+    });
+  }
+  [addFolderPathInput, addFolderAliasInput, createFolderNameInput].forEach(input => {
+    if (!input) return;
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        void submitAddFolderModal();
+      } else if (e.key === "Escape") {
+        closeAddFolderModal();
+      }
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && addFolderModal && !addFolderModal.classList.contains("hidden")) {
+      closeAddFolderModal();
+    }
+  });
 
   // Helper for escaping HTML strings safely
   function escapeHtml(str) {

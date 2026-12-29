@@ -201,7 +201,7 @@ def clear_discovery_cache() -> None:
         _cache.clear()
 
 
-def _request(path, payload=None, cancel_event=None, *, base_url=None, api_key=_UNSET):
+def _request(path, payload=None, cancel_event=None, *, base_url=None, api_key=_UNSET, extra_headers=None):
     """Yield decoded SSE events or one JSON response; close on cancellation.
 
     ``base_url``/``api_key`` select a non-default local endpoint (the DGX 1214
@@ -213,7 +213,12 @@ def _request(path, payload=None, cancel_event=None, *, base_url=None, api_key=_U
     )
     url = urllib.parse.urlsplit(resolved_base_url)
     cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-    conn = cls(url.hostname, url.port, timeout=5)
+    is_loopback_probe = payload is None and (url.hostname or "").lower() in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }
+    conn = cls(url.hostname, url.port, timeout=0.35 if is_loopback_probe else 5)
     finished = threading.Event()
 
     def check_cancel():
@@ -257,6 +262,10 @@ def _request(path, payload=None, cancel_event=None, *, base_url=None, api_key=_U
             key = str(api_key or "").strip()
         if key:
             headers["Authorization"] = "Bearer " + key
+        if isinstance(extra_headers, dict):
+            for hk, hv in extra_headers.items():
+                if isinstance(hk, str) and isinstance(hv, str) and hk.strip() and hv.strip():
+                    headers[hk.strip()] = hv.strip()
         request_path = path if path.startswith("/") else url.path + "/" + path
         conn.request("POST" if payload is not None else "GET", request_path,
                      json.dumps(payload).encode() if payload is not None else None, headers)
@@ -349,6 +358,15 @@ def _detect_local_vision(
     if "vision" in normalized_entry_caps or "image" in normalized_entry_caps:
         return True
     if isinstance(entry, dict):
+        if entry.get("vision") is True:
+            return True
+        top_modalities = entry.get("input_modalities")
+        if isinstance(top_modalities, list):
+            normalized_top = {
+                str(m).strip().lower() for m in top_modalities if isinstance(m, str)
+            }
+            if "vision" in normalized_top or "image" in normalized_top:
+                return True
         arch = entry.get("architecture")
         input_modalities = arch.get("input_modalities") if isinstance(arch, dict) else None
         if isinstance(input_modalities, list):
@@ -387,8 +405,13 @@ def _detect_local_thinking(
         return True
     if isinstance(entry, dict):
         reasoning = entry.get("reasoning")
-        if isinstance(reasoning, dict) and isinstance(reasoning.get("supported_efforts"), list) and reasoning.get("supported_efforts"):
-            return True
+        if isinstance(reasoning, dict):
+            if reasoning.get("thinks") is True:
+                return True
+            for efforts_key in ("supported_efforts", "efforts"):
+                efforts_val = reasoning.get(efforts_key)
+                if isinstance(efforts_val, list) and efforts_val:
+                    return True
     return model_id_suggests_thinking(raw_id)
 
 
@@ -491,13 +514,40 @@ def discover_local_models(force=False, *, base_url=None, api_key=_UNSET, endpoin
                         llamacpp_props = props_payload
                 except (OSError, ValueError, RuntimeError, http.client.HTTPException, StopIteration):
                     pass
+            # Deduplicate local/-prefixed root targets when the same server also
+            # advertises a clean short alias pointing to that root (e.g. Splash
+            # returns both `local/Qwen4-35B-A3B` and `Qwen4-35B-A3B` with
+            # `root: "local/Qwen4-35B-A3B"`).
+            entry_ids = {
+                e.get("id")
+                for e in entries
+                if isinstance(e, dict) and isinstance(e.get("id"), str) and e.get("id")
+            }
+            redundant_root_ids = {
+                e.get("root")
+                for e in entries
+                if isinstance(e, dict)
+                and isinstance(e.get("id"), str)
+                and isinstance(e.get("root"), str)
+                and e.get("root") in entry_ids
+                and e.get("root") != e.get("id")
+                and e.get("root").startswith("local/")
+                and e.get("id") == e.get("root").removeprefix("local/")
+            }
             seen = set()
             desc = _local_model_description()
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
                 raw_id = entry.get("id")
-                if not isinstance(raw_id, str) or not raw_id or len(raw_id) > 150 or any(ord(c) < 32 for c in raw_id) or raw_id in seen:
+                if (
+                    not isinstance(raw_id, str)
+                    or not raw_id
+                    or len(raw_id) > 150
+                    or any(ord(c) < 32 for c in raw_id)
+                    or raw_id in seen
+                    or raw_id in redundant_root_ids
+                ):
                     continue
                 seen.add(raw_id)
                 digest = hashlib.sha256(raw_id.encode()).hexdigest()[:12]
@@ -530,11 +580,13 @@ def discover_local_models(force=False, *, base_url=None, api_key=_UNSET, endpoin
         return result
 
 
-def complete_local(model, messages, *, thinking=False, progress_callback=None, cancel_event=None, max_tokens=4096, base_url=None, api_key=_UNSET, metrics_out=None):
+def complete_local(model, messages, *, thinking=False, progress_callback=None, cancel_event=None, max_tokens=4096, base_url=None, api_key=_UNSET, metrics_out=None, session_id=None):
     clear_last_local_metrics()
     if isinstance(metrics_out, dict):
         metrics_out.clear()
     explicit_endpoint = base_url is not None or api_key is not _UNSET
+    clean_sid = "".join(ch for ch in str(session_id or "").strip() if 32 <= ord(ch) < 127)[:128]
+    affinity_kw = {"extra_headers": {"X-Session-Id": clean_sid}} if clean_sid else {}
     attempt_messages = list(messages) if isinstance(messages, list) else messages
     include_stream_options = True
     while True:
@@ -550,9 +602,9 @@ def complete_local(model, messages, *, thinking=False, progress_callback=None, c
         last_usage: Optional[dict[str, Any]] = None
         last_timings: Optional[dict[str, Any]] = None
         if explicit_endpoint:
-            events = _request("chat/completions", payload, cancel_event, base_url=base_url, api_key=api_key)
+            events = _request("chat/completions", payload, cancel_event, base_url=base_url, api_key=api_key, **affinity_kw)
         else:
-            events = _request("chat/completions", payload, cancel_event)
+            events = _request("chat/completions", payload, cancel_event, **affinity_kw)
         parts = []
         finished = False
         try:

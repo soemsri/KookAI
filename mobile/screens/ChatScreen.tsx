@@ -429,6 +429,7 @@ const USAGE_PROVIDER_NAMES: Record<UsageProviderId, string> = {
 };
 const USAGE_STATUS_LABELS: Record<string, string> = {
   ok: 'Live',
+  local: 'Unlimited',
   stale: 'Last run',
   not_logged_in: 'Not signed in',
   token_expired: 'Sign-in expired',
@@ -517,6 +518,7 @@ const PREFERENCE_KEYS = {
   codexSpeed: 'settings_codex_speed',
   claudeEffort: 'settings_claude_effort',
   claudeThinking: 'settings_claude_thinking',
+  localThinking: 'settings_local_thinking',
   convoId: 'last_selected_convo_id',
   project: 'last_selected_project',
   modelUsage: 'settings_model_usage',
@@ -1212,6 +1214,7 @@ const [selectedCodexEffort, setSelectedCodexEffort] = useState<CodexEffort>("Med
 const [selectedCodexSpeed, setSelectedCodexSpeed] = useState<CodexSpeed>("Standard");
 const [selectedClaudeEffort, setSelectedClaudeEffort] = useState<ClaudeEffort>("Medium");
 const [selectedClaudeThinking, setSelectedClaudeThinking] = useState(true);
+const [selectedLocalThinking, setSelectedLocalThinking] = useState(false);
 const [selectedTarget, setSelectedTarget] = useState(DEFAULT_EXECUTION_TARGET);
 const [selectedSpeechLang, setSelectedSpeechLang] = useState("th-TH");
 const [selectedThemeMode, setSelectedThemeMode] = useState<ThemeMode>("system");
@@ -1288,6 +1291,7 @@ const [draftSettingsCodexEffort, setDraftSettingsCodexEffort] = useState<CodexEf
 const [draftSettingsCodexSpeed, setDraftSettingsCodexSpeed] = useState<CodexSpeed>(selectedCodexSpeed);
 const [draftSettingsClaudeEffort, setDraftSettingsClaudeEffort] = useState<ClaudeEffort>(selectedClaudeEffort);
 const [draftSettingsClaudeThinking, setDraftSettingsClaudeThinking] = useState(selectedClaudeThinking);
+const [draftSettingsLocalThinking, setDraftSettingsLocalThinking] = useState(selectedLocalThinking);
 const [draftSettingsTarget, setDraftSettingsTarget] = useState(selectedTarget);
 const [draftSettingsSpeechLang, setDraftSettingsSpeechLang] = useState(selectedSpeechLang);
 const [draftSettingsThemeMode, setDraftSettingsThemeMode] = useState<ThemeMode>(selectedThemeMode);
@@ -1482,7 +1486,7 @@ const applySelectedModel = (modelName: string, options?: { recordUsage?: boolean
       getClaudeEfforts(modelName).some((item) => item.value === 'Medium') ? 'Medium' : 'High'
     );
   }
-  if (nextModel.thinkingRequired) {
+  if (nextModel.thinkingRequired && nextModel.provider !== 'local') {
     setSelectedClaudeThinking(true);
   }
 
@@ -1597,6 +1601,7 @@ useEffect(() => {
         savedCodexSpeed,
         savedClaudeEffort,
         savedClaudeThinking,
+        savedLocalThinking,
         savedConvoId,
         savedProject,
         savedModelUsage,
@@ -1610,6 +1615,7 @@ useEffect(() => {
         SecureStore.getItemAsync(PREFERENCE_KEYS.codexSpeed),
         SecureStore.getItemAsync(PREFERENCE_KEYS.claudeEffort),
         SecureStore.getItemAsync(PREFERENCE_KEYS.claudeThinking),
+        SecureStore.getItemAsync(PREFERENCE_KEYS.localThinking),
         SecureStore.getItemAsync(PREFERENCE_KEYS.convoId),
         SecureStore.getItemAsync(PREFERENCE_KEYS.project),
         SecureStore.getItemAsync(PREFERENCE_KEYS.modelUsage),
@@ -1670,6 +1676,9 @@ useEffect(() => {
       }
       if (savedClaudeThinking === 'true' || savedClaudeThinking === 'false') {
         setSelectedClaudeThinking(savedClaudeThinking === 'true');
+      }
+      if (savedLocalThinking === 'true' || savedLocalThinking === 'false') {
+        setSelectedLocalThinking(savedLocalThinking === 'true');
       }
       if (savedTarget && targetsList.some((target) => target.value === savedTarget)) {
         setSelectedTarget(savedTarget);
@@ -1960,6 +1969,7 @@ setDraftSettingsCodexEffort(selectedCodexEffort);
 setDraftSettingsCodexSpeed(selectedCodexSpeed);
 setDraftSettingsClaudeEffort(selectedClaudeEffort);
 setDraftSettingsClaudeThinking(selectedClaudeThinking);
+setDraftSettingsLocalThinking(selectedLocalThinking);
 setDraftSettingsTarget(selectedTarget);
 setDraftSettingsSpeechLang(selectedSpeechLang);
 setDraftSettingsThemeMode(selectedThemeMode);
@@ -1982,11 +1992,15 @@ const nextClaudeEffort = !draftModelOption?.supportsClaudeEffort
   || draftClaudeEfforts.some((item) => item.value === draftSettingsClaudeEffort)
   ? draftSettingsClaudeEffort
   : (draftClaudeEfforts.some((item) => item.value === 'Medium') ? 'Medium' : 'High');
-const nextClaudeThinking = draftModelOption?.thinkingRequired ? true : draftSettingsClaudeThinking;
+const nextClaudeThinking = (draftModelOption?.thinkingRequired && draftModelOption?.provider !== 'local')
+  ? true
+  : draftSettingsClaudeThinking;
+const nextLocalThinking = draftSettingsLocalThinking;
 setSelectedCodexEffort(nextEffort);
 setSelectedCodexSpeed(nextSpeed);
 setSelectedClaudeEffort(nextClaudeEffort);
 setSelectedClaudeThinking(nextClaudeThinking);
+setSelectedLocalThinking(nextLocalThinking);
 setSelectedTarget(draftSettingsTarget);
 setSelectedSpeechLang(draftSettingsSpeechLang);
 setSelectedThemeMode(draftSettingsThemeMode);
@@ -1999,6 +2013,7 @@ SecureStore.setItemAsync(PREFERENCE_KEYS.codexEffort, nextEffort),
 SecureStore.setItemAsync(PREFERENCE_KEYS.codexSpeed, nextSpeed),
 SecureStore.setItemAsync(PREFERENCE_KEYS.claudeEffort, nextClaudeEffort),
 SecureStore.setItemAsync(PREFERENCE_KEYS.claudeThinking, String(nextClaudeThinking)),
+SecureStore.setItemAsync(PREFERENCE_KEYS.localThinking, String(nextLocalThinking)),
 SecureStore.setItemAsync(PREFERENCE_KEYS.target, draftSettingsTarget),
 SecureStore.setItemAsync(PREFERENCE_KEYS.speechLang, draftSettingsSpeechLang),
 SecureStore.setItemAsync(PREFERENCE_KEYS.themeMode, draftSettingsThemeMode),
@@ -2641,9 +2656,18 @@ const selectConversation = async (
         }
       }
       if (data.thinking !== undefined) {
-        setSelectedClaudeThinking(data.thinking !== false);
-        if (updateModelPreference) {
-          SecureStore.setItemAsync(PREFERENCE_KEYS.claudeThinking, String(data.thinking !== false)).catch(() => {});
+        const isLocalConvoModel = resolvedProvider === 'local' || getModelOption(data.model)?.provider === 'local';
+        if (isLocalConvoModel) {
+          const nextLocal = data.thinking === true;
+          setSelectedLocalThinking(nextLocal);
+          if (updateModelPreference) {
+            SecureStore.setItemAsync(PREFERENCE_KEYS.localThinking, String(nextLocal)).catch(() => {});
+          }
+        } else {
+          setSelectedClaudeThinking(data.thinking !== false);
+          if (updateModelPreference) {
+            SecureStore.setItemAsync(PREFERENCE_KEYS.claudeThinking, String(data.thinking !== false)).catch(() => {});
+          }
         }
       }
     }
@@ -2908,7 +2932,7 @@ model: selectedModel,
 provider: queuedProvider,
 effort: ['claude', 'xai', 'muse'].includes(queuedProvider) ? selectedClaudeEffort : selectedCodexEffort,
 speed: selectedCodexSpeed,
-thinking: selectedClaudeThinking,
+thinking: queuedProvider === 'local' ? selectedLocalThinking : selectedClaudeThinking,
 target: selectedTarget,
 project: selectedProjectRef.current,
 conversationId,
@@ -3296,7 +3320,8 @@ setQueuedPromptList(nextQueue);
     const requestEffort = options?.effort
       || (['claude', 'xai', 'muse'].includes(requestProvider) ? selectedClaudeEffort : selectedCodexEffort);
     const requestSpeed = options?.speed || selectedCodexSpeed;
-    const requestThinking = options?.thinking ?? selectedClaudeThinking;
+    const defaultModelThinking = requestProvider === 'local' ? selectedLocalThinking : selectedClaudeThinking;
+    const requestThinking = options?.thinking ?? defaultModelThinking;
     const requestTarget = options?.target || selectedTarget;
 
     // Support `/multi proj1,proj2 <prompt>` or Multi-Project Mode selection
@@ -3864,7 +3889,7 @@ setQueuedPromptList(nextQueue);
     const primary = providers[primaryId] || {
       id: primaryId,
       name: USAGE_PROVIDER_NAMES[primaryId],
-      status: 'unavailable',
+      status: primaryId === 'local' ? 'local' : 'unavailable',
       available: false,
       windows: [],
       balances: [],
@@ -4789,12 +4814,26 @@ setQueuedPromptList(nextQueue);
                         <View>
                           <Text style={[styles.codexOptionLabel, { color: theme.textMuted }]}>Thinking</Text>
                           <Text style={[styles.codexOptionValue, { color: theme.textPrimary }]}>
-                            {selectedClaudeThinking ? 'On' : 'Off'}
+                            {(getModelOption(selectedModel)?.provider === 'local'
+                              ? selectedLocalThinking
+                              : selectedClaudeThinking)
+                              ? 'On'
+                              : 'Off'}
                           </Text>
                         </View>
                         <Switch
-                          value={selectedClaudeThinking}
-                          onValueChange={setSelectedClaudeThinking}
+                          value={getModelOption(selectedModel)?.provider === 'local'
+                            ? selectedLocalThinking
+                            : selectedClaudeThinking}
+                          onValueChange={(val) => {
+                            if (getModelOption(selectedModel)?.provider === 'local') {
+                              setSelectedLocalThinking(val);
+                              SecureStore.setItemAsync(PREFERENCE_KEYS.localThinking, String(val)).catch(() => {});
+                            } else {
+                              setSelectedClaudeThinking(val);
+                              SecureStore.setItemAsync(PREFERENCE_KEYS.claudeThinking, String(val)).catch(() => {});
+                            }
+                          }}
                           disabled={isPromptDisabled || Boolean(getModelOption(selectedModel)?.thinkingRequired)}
                           trackColor={{ false: theme.borderColor, true: theme.accent }}
                           thumbColor="#ffffff"
@@ -5616,10 +5655,14 @@ setQueuedPromptList(nextQueue);
                         </Text>
                       </View>
                       <Switch
-                        value={getModelOption(draftSettingsModel)?.thinkingRequired
-                          ? true
-                          : draftSettingsClaudeThinking}
-                        onValueChange={setDraftSettingsClaudeThinking}
+                        value={getModelOption(draftSettingsModel)?.provider === 'local'
+                          ? draftSettingsLocalThinking
+                          : (getModelOption(draftSettingsModel)?.thinkingRequired
+                            ? true
+                            : draftSettingsClaudeThinking)}
+                        onValueChange={getModelOption(draftSettingsModel)?.provider === 'local'
+                          ? setDraftSettingsLocalThinking
+                          : setDraftSettingsClaudeThinking}
                         disabled={Boolean(getModelOption(draftSettingsModel)?.thinkingRequired)}
                         trackColor={{ false: theme.borderColor, true: theme.accent }}
                         thumbColor="#ffffff"

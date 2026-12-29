@@ -102,6 +102,8 @@ class VeltraQwen4BackendTests(unittest.TestCase):
         self.assertFalse(models[0]["capabilities"]["vision"])
 
     def test_dsh_env_applies_veltra_defaults_and_overrides(self):
+        default_env = veltraqwen4_backend.dsh_env({})
+        self.assertEqual(default_env["KOOKAI_DSH_DEFAULT_MAX_TOKENS"], "6144")
         env = veltraqwen4_backend.dsh_env(
             {
                 "KOOKAI_DSH_CONTEXT_WINDOW": "131072",
@@ -398,6 +400,218 @@ class VeltraQwen4CatalogAndConnectTests(unittest.TestCase):
             "local-veltraqwen4-test",
             [m["id"] for m in data["catalog"]["models"] if m["provider"] == "local"],
         )
+
+
+class VeltraQwen4DshMaxTokensRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        local_backend._cache.clear()
+        self._env = mock.patch.dict(
+            os.environ,
+            {
+                "KOOKAI_LOCAL_HARNESS": "dsh",
+                "KOOKAI_VELTRAQWEN4_ENABLED": "1",
+                "KOOKAI_VELTRAQWEN4_URL": "http://127.0.0.1:8099/v1",
+                "KOOKAI_VELTRAQWEN4_API_KEY": "",
+            },
+        )
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        self.addCleanup(local_backend._cache.clear)
+        self.catalog = {
+            "schema_version": 1,
+            "catalog_version": "test-veltraqwen4-dsh",
+            "default_model": VELTRA_LOCAL_MODEL["id"],
+            "models": [VELTRA_LOCAL_MODEL],
+        }
+
+    def test_veltra_dsh_env_overrides_256k_ambient_compaction_and_pruner_settings(self):
+        merged = veltraqwen4_backend.dsh_env(
+            {
+                "KOOKAI_DSH_CONTEXT_WINDOW": "262144",
+                "KOOKAI_DSH_COMPACTION_THRESHOLD_RATIO": "0.78",
+                "KOOKAI_DSH_TOOL_PRUNE_THRESHOLD_CHARS": "49152",
+            }
+        )
+        self.assertEqual(merged["KOOKAI_DSH_CONTEXT_WINDOW"], "32768")
+        self.assertEqual(merged["KOOKAI_DSH_DEFAULT_MAX_TOKENS"], "6144")
+        self.assertEqual(merged["KOOKAI_DSH_LITE_HARNESS"], "1")
+        self.assertEqual(merged["KOOKAI_DSH_COMPACTION_HEADROOM_TOKENS"], "4096")
+        self.assertEqual(merged["KOOKAI_DSH_TOOL_PRUNE_THRESHOLD_CHARS"], "8192")
+        self.assertEqual(merged["KOOKAI_DSH_SPILL_MAX_INLINE_TOKENS"], "4096")
+
+    def test_resumed_dsh_session_hitting_max_tokens_recovers_with_clean_fresh_session(self):
+        import json as _json
+        import subprocess as _sp
+
+        calls = []
+        loop_text = "The user greeted me.\n\n" + "\n\n".join(
+            ["I'll respond with a friendly greeting and ask what they'd like to work on."] * 20
+        )
+
+        def fake_run_agent(cmd, cwd_path, **kwargs):
+            calls.append((list(cmd), kwargs.get("stdin_text", "")))
+            if "--session-id" in cmd:
+                sid = cmd[cmd.index("--session-id") + 1]
+                out = "\n".join(
+                    [
+                        _json.dumps({"type": "session", "sessionId": sid}),
+                        _json.dumps({"type": "final", "sessionId": sid, "reason": {"kind": "max-tokens"}, "text": loop_text}),
+                    ]
+                )
+                return _sp.CompletedProcess(cmd, 1, stdout=out, stderr="")
+            out = "\n".join(
+                [
+                    _json.dumps({"type": "session", "sessionId": "session-clean-2"}),
+                    _json.dumps({"type": "final", "sessionId": "session-clean-2", "reason": {"kind": "completed"}, "text": "สวัสดีครับ! มีอะไรให้ช่วยไหมครับ"}),
+                ]
+            )
+            return _sp.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        prior_history = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hi! How can I help you today?"},
+            {"role": "user", "content": "สวัสดี"},
+            {
+                "role": "assistant",
+                "content": "⚠️ **DeepSeek Harness CLI Error (Exit Code 1)**\n\n```\nmax-tokens\n```",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_dir = os.path.join(tmp, "KookAI")
+            os.makedirs(ws_dir)
+            with (
+                mock.patch.object(main, "PROJECTS_ROOTS", (tmp,)),
+                mock.patch.object(main, "load_runtime_model_catalog", return_value=self.catalog),
+                mock.patch.object(main, "should_use_claude_local_harness", return_value=False),
+                mock.patch.object(main, "should_use_dsh_harness", return_value=True),
+                mock.patch.object(main, "resolve_dsh_executable", return_value="dsh"),
+                mock.patch.object(main, "convo_id_mapping", {}),
+                mock.patch.object(main, "in_memory_chats", {"local_dsh_poisoned-1": list(prior_history)}),
+                mock.patch.object(main, "run_agent_command", side_effect=fake_run_agent),
+            ):
+                reply, cid = main.run_local_llm(
+                    "สวัสดี",
+                    VELTRA_LOCAL_MODEL["id"],
+                    "local_dsh_poisoned-1",
+                    "KookAI",
+                    target="Real",
+                )
+        self.assertEqual(reply, "สวัสดีครับ! มีอะไรให้ช่วยไหมครับ")
+        self.assertEqual(cid, "local_dsh_session-clean-2")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--session-id", calls[0][0])
+        self.assertNotIn("--session-id", calls[1][0])
+        # Clean prior turn is retained, while the failed max-tokens turn pair is stripped.
+        self.assertIn("[User]: Hi", calls[1][1])
+        self.assertIn("[Assistant]: Hi! How can I help you today?", calls[1][1])
+        self.assertNotIn("DeepSeek Harness CLI Error", calls[1][1])
+
+    def test_fresh_dsh_degenerate_max_tokens_falls_back_to_direct_veltra_without_cloud_or_dup_history(self):
+        import json as _json
+        import subprocess as _sp
+
+        loop_text = "\n\n".join(
+            ["I'll respond with a friendly greeting and ask what they'd like to work on. I'll keep it simple."] * 20
+        )
+
+        def always_loop_dsh(cmd, cwd_path, **kwargs):
+            out = "\n".join(
+                [
+                    _json.dumps({"type": "session", "sessionId": "session-loop"}),
+                    _json.dumps({"type": "final", "sessionId": "session-loop", "reason": {"kind": "max-tokens"}, "text": loop_text}),
+                ]
+            )
+            return _sp.CompletedProcess(cmd, 1, stdout=out, stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_dir = os.path.join(tmp, "KookAI")
+            os.makedirs(ws_dir)
+            chats = {
+                "local_dsh_old-loop": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello!"},
+                ]
+            }
+            mapping = {}
+            with (
+                mock.patch.object(main, "PROJECTS_ROOTS", (tmp,)),
+                mock.patch.object(main, "CANONICAL_CONVERSATIONS_FILE", os.path.join(tmp, "conversations.json")),
+                mock.patch.object(main, "CONVERSATION_METADATA_FILE", os.path.join(tmp, "metadata.json")),
+                mock.patch.object(main, "get_workspace_alignment_context", return_value=""),
+                mock.patch.object(main, "load_runtime_model_catalog", return_value=self.catalog),
+                mock.patch.object(main, "should_use_claude_local_harness", return_value=False),
+                mock.patch.object(main, "should_use_dsh_harness", return_value=True),
+                mock.patch.object(main, "resolve_dsh_executable", return_value="dsh"),
+                mock.patch.object(main, "convo_id_mapping", mapping),
+                mock.patch.object(main, "in_memory_chats", chats),
+                mock.patch.object(main, "run_agent_command", side_effect=always_loop_dsh),
+                mock.patch.object(main, "complete_local", return_value="สวัสดีครับจาก Veltra โดยตรง!") as direct_complete,
+                mock.patch.object(main, "is_provider_available") as cloud_available,
+            ):
+                req = main.ChatRequest(
+                    message="สวัสดี",
+                    model=VELTRA_LOCAL_MODEL["id"],
+                    provider="local",
+                    workspace="KookAI",
+                    target="Real",
+                    conversation_id="local_dsh_old-loop",
+                )
+                res = main.build_chat_response(req)
+                saved_cid = res["conversation_id"]
+                self.assertEqual(res["reply"], "สวัสดีครับจาก Veltra โดยตรง!")
+                self.assertFalse(saved_cid.startswith("local_dsh_"))
+                cloud_available.assert_not_called()
+                direct_complete.assert_called_once()
+                sent_msgs = direct_complete.call_args.args[1]
+                self.assertEqual(
+                    [m["role"] for m in sent_msgs],
+                    ["system", "user", "assistant", "user"],
+                )
+                # Ensure rotated in-memory transcript has exact 4 messages (no doubled prior history).
+                self.assertEqual(len(chats[saved_cid]), 4)
+
+    def test_fresh_dsh_non_repetitive_max_tokens_salvages_partial_answer(self):
+        import json as _json
+        import subprocess as _sp
+
+        genuine_partial = "\n".join(
+            f"Step {i}: Detailed architectural analysis of subsystem {i} and its failover invariants."
+            for i in range(1, 20)
+        )
+
+        def truncated_dsh(cmd, cwd_path, **kwargs):
+            out = "\n".join(
+                [
+                    _json.dumps({"type": "session", "sessionId": "session-trunc"}),
+                    _json.dumps({"type": "final", "sessionId": "session-trunc", "reason": {"kind": "max-tokens"}, "text": genuine_partial}),
+                ]
+            )
+            return _sp.CompletedProcess(cmd, 1, stdout=out, stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_dir = os.path.join(tmp, "KookAI")
+            os.makedirs(ws_dir)
+            with (
+                mock.patch.object(main, "PROJECTS_ROOTS", (tmp,)),
+                mock.patch.object(main, "load_runtime_model_catalog", return_value=self.catalog),
+                mock.patch.object(main, "should_use_claude_local_harness", return_value=False),
+                mock.patch.object(main, "should_use_dsh_harness", return_value=True),
+                mock.patch.object(main, "resolve_dsh_executable", return_value="dsh"),
+                mock.patch.object(main, "convo_id_mapping", {}),
+                mock.patch.object(main, "in_memory_chats", {}),
+                mock.patch.object(main, "run_agent_command", side_effect=truncated_dsh),
+                mock.patch.object(main, "complete_local") as direct_complete,
+            ):
+                reply, cid = main.run_local_llm(
+                    "Explain all subsystems",
+                    VELTRA_LOCAL_MODEL["id"],
+                    "conv_fresh_1",
+                    "KookAI",
+                )
+        self.assertIn("Step 1: Detailed architectural analysis", reply)
+        self.assertIn("per-turn token limit", reply)
+        self.assertEqual(cid, "conv_fresh_1")
+        direct_complete.assert_not_called()
 
 
 if __name__ == "__main__":

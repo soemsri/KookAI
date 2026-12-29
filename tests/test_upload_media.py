@@ -266,3 +266,368 @@ class MediaPersistenceAndServingTests(unittest.IsolatedAsyncioTestCase):
                 stored_user_msg = main.in_memory_chats["resolved_cid_55"][0]["content"]
                 self.assertIn("media__55.heic", stored_user_msg)
                 self.assertIn("media__55.heic", main.chat_tasks["t_55"]["user_visible_message"])
+
+    async def test_agy_receives_image_path_and_add_dir_without_file_uri_markdown(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            workspace_dir = os.path.join(tmp_dir, "workspace_bestland")
+            kookai_cli_dir = os.path.join(tmp_dir, "kookai_cli")
+            cli_dir = os.path.join(tmp_dir, "missing_agy_cli")
+            data_dir = os.path.join(tmp_dir, "missing_agy_data")
+            os.makedirs(workspace_dir, exist_ok=True)
+            os.makedirs(kookai_cli_dir, exist_ok=True)
+
+            client = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app, client=("127.0.0.1", 1234)),
+                base_url="http://kookai.test",
+            )
+            try:
+                captured_agy = {}
+
+                def fake_run_agy_cmd(cmd, cwd, **kwargs):
+                    import subprocess
+                    captured_agy["cmd"] = list(cmd)
+                    captured_agy["cwd"] = cwd
+                    return subprocess.CompletedProcess(cmd, 0, stdout="ดึงด้วย vision-crawler ครับ", stderr="")
+
+                fake_model = {
+                    "id": "Gemini 4 Carbon (High)",
+                    "provider": "agy",
+                    "capabilities": {"thinking": True, "thinking_required": False, "effort": []},
+                }
+                with (
+                    mock.patch.object(main, "ANTIGRAVITY_CLI_DIR", cli_dir),
+                    mock.patch.object(main, "ANTIGRAVITY_DATA_DIR", data_dir),
+                    mock.patch.object(main, "KOOKAI_CLI_DIR", kookai_cli_dir),
+                    mock.patch.object(main, "resolve_chat_model", return_value=fake_model),
+                    mock.patch.object(main, "resolve_project_directory", return_value=workspace_dir),
+                    mock.patch.object(main, "resolve_workspace_dir_safely", return_value=workspace_dir),
+                    mock.patch.object(main, "get_workspace_alignment_context", return_value=""),
+                    mock.patch.object(main, "get_existing_db_ids", return_value=set()),
+                    mock.patch.object(main, "run_agy_command", side_effect=fake_run_agy_cmd),
+                    mock.patch.object(main, "persist_conversation_metadata"),
+                    mock.patch.object(main, "persist_canonical_conversation"),
+                    mock.patch.dict(main.pending_media, {}, clear=True),
+                    mock.patch.dict(main.convo_id_mapping, {}, clear=True),
+                    mock.patch.dict(main.in_memory_chats, {}, clear=True),
+                    mock.patch.dict(main.chat_tasks, {"t_agy_img": {"status": "running"}}, clear=True),
+                ):
+                    up = await client.post(
+                        "/api/upload-media?conversation_id=temp_Bestland_1&filename=listing.jpg",
+                        content=b"\xff\xd8\xff\xe0fake-jpeg-bytes",
+                        headers={"Content-Type": "application/octet-stream"},
+                    )
+                    self.assertEqual(up.status_code, 200)
+                    uploaded_path = os.path.normpath(up.json()["path"])
+                    media_dir = os.path.abspath(os.path.dirname(uploaded_path))
+
+                    req = main.ChatRequest(
+                        message="ดูให้หน่อยว่ารายการนี้มันถูกดึงด้วย crawler ตัวไหน",
+                        model="Gemini 4 Carbon (High)",
+                        workspace="Bestland",
+                        target="Sandbox",
+                        conversation_id="temp_Bestland_1",
+                        provider="agy",
+                    )
+                    res = main.build_chat_response(req, task_id="t_agy_img")
+                    visible_msg = main.chat_tasks["t_agy_img"]["user_visible_message"]
+                    persisted_msg = main.in_memory_chats[res["conversation_id"]][0]["content"]
+
+                self.assertEqual(res["reply"], "ดึงด้วย vision-crawler ครับ")
+                cmd = captured_agy["cmd"]
+                print_idx = cmd.index("--print")
+                cli_prompt = cmd[print_idx + 1]
+                self.assertIn("--sandbox", cmd)
+                add_dirs = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "--add-dir"]
+                self.assertIn(workspace_dir, add_dirs)
+                self.assertIn(media_dir, add_dirs)
+                self.assertIn(f"[Attached Image File: {uploaded_path}]", cli_prompt)
+                self.assertIn("read_file", cli_prompt)
+                self.assertNotIn("![Attached Image](file://", cli_prompt)
+                # UI-visible message and canonical history still contain the local file URI Markdown
+                self.assertIn("![Attached Image](file:///", visible_msg)
+                self.assertIn("![Attached Image](file:///", persisted_msg)
+            finally:
+                await client.aclose()
+
+    def test_empty_caption_with_image_and_document_builds_clean_prompt_and_visible_message(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            workspace_dir = os.path.join(tmp_dir, "ws")
+            media_dir = os.path.join(tmp_dir, "media")
+            os.makedirs(workspace_dir, exist_ok=True)
+            os.makedirs(media_dir, exist_ok=True)
+            img_path = os.path.join(media_dir, "media__1.png")
+            pdf_path = os.path.join(media_dir, "media__2.pdf")
+            with open(img_path, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n")
+            with open(pdf_path, "wb") as f:
+                f.write(b"%PDF-1.4")
+
+            captured = {}
+
+            def fake_selected_cli(prompt, model_ui, cid, target, ws, prov, effort, speed, thinking, image_paths, *a, **kw):
+                captured["prompt"] = prompt
+                captured["image_paths"] = list(image_paths or [])
+                return ("Analyzed both", "resolved_empty_cap")
+
+            fake_model = {
+                "id": "Gemini 4 Carbon (High)",
+                "provider": "agy",
+                "capabilities": {"thinking": True, "thinking_required": False, "effort": []},
+            }
+            req = main.ChatRequest(
+                message="",
+                model="Gemini 4 Carbon (High)",
+                workspace="KookAI",
+                target="Sandbox",
+                conversation_id="temp_empty_cap",
+                provider="agy",
+            )
+            with (
+                mock.patch.object(main, "resolve_chat_model", return_value=fake_model),
+                mock.patch.object(main, "resolve_project_directory", return_value=workspace_dir),
+                mock.patch.object(main, "resolve_workspace_dir_safely", return_value=workspace_dir),
+                mock.patch.object(main, "get_workspace_alignment_context", return_value=""),
+                mock.patch.object(main, "run_selected_cli", side_effect=fake_selected_cli),
+                mock.patch.object(main, "persist_conversation_metadata"),
+                mock.patch.object(main, "persist_canonical_conversation"),
+                mock.patch.dict(main.pending_media, {"temp_empty_cap": [img_path, pdf_path]}, clear=True),
+                mock.patch.dict(main.in_memory_chats, {}, clear=True),
+                mock.patch.dict(main.chat_tasks, {"t_empty": {"status": "running"}}, clear=True),
+            ):
+                main.build_chat_response(req, task_id="t_empty")
+                visible = main.chat_tasks["t_empty"]["user_visible_message"]
+
+            self.assertIn("Please inspect and analyze the attached file(s).", captured["prompt"])
+            self.assertIn(f"[Attached Image File: {os.path.normpath(img_path)}]", captured["prompt"])
+            self.assertIn(f"[Attached Media File: {os.path.normpath(pdf_path)}]", captured["prompt"])
+            self.assertEqual(
+                captured["image_paths"],
+                [os.path.normpath(img_path), os.path.normpath(pdf_path)],
+            )
+            self.assertTrue(visible.startswith("![Attached Image](file:///"))
+            self.assertFalse(visible.endswith("\n\n"))
+
+    def test_provider_failover_from_claude_to_agy_keeps_image_add_dir_and_omits_file_uri_markdown(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            workspace_dir = os.path.join(tmp_dir, "ws")
+            media_dir = os.path.join(tmp_dir, "brain_media")
+            os.makedirs(workspace_dir, exist_ok=True)
+            os.makedirs(media_dir, exist_ok=True)
+            img_path = os.path.join(media_dir, "media__77.jpg")
+            with open(img_path, "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0jpeg")
+
+            claude_cmds = []
+            agy_cmds = []
+
+            def fake_agent_cmd(cmd, cwd, **kwargs):
+                claude_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Claude quota error")
+
+            def fake_agy_cmd(cmd, cwd, **kwargs):
+                agy_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="Recovered via agy", stderr="")
+
+            fake_claude_model = {
+                "id": "Sonnet 5.5",
+                "provider": "claude",
+                "capabilities": {"thinking": True, "thinking_required": False, "effort": ["Low", "Medium", "High"]},
+            }
+            req = main.ChatRequest(
+                message="What is in this screenshot?",
+                model="Sonnet 5.5",
+                workspace="KookAI",
+                target="Sandbox",
+                conversation_id="temp_failover_img",
+                provider="claude",
+                effort="Medium",
+            )
+            with (
+                mock.patch.object(main, "resolve_chat_model", return_value=fake_claude_model),
+                mock.patch.object(main, "resolve_project_directory", return_value=workspace_dir),
+                mock.patch.object(main, "resolve_workspace_dir_safely", return_value=workspace_dir),
+                mock.patch.object(main, "get_workspace_alignment_context", return_value=""),
+                mock.patch.object(main, "resolve_claude_executable", return_value="claude"),
+                mock.patch.object(main, "run_agent_command", side_effect=fake_agent_cmd),
+                mock.patch.object(main, "is_provider_available", side_effect=lambda p: p == "agy"),
+                mock.patch.object(main, "get_existing_db_ids", return_value=set()),
+                mock.patch.object(main, "run_agy_command", side_effect=fake_agy_cmd),
+                mock.patch.object(main, "persist_conversation_metadata"),
+                mock.patch.object(main, "persist_canonical_conversation"),
+                mock.patch.object(main, "persist_claude_exchange", create=True),
+                mock.patch.dict(main.pending_media, {"temp_failover_img": [img_path]}, clear=True),
+                mock.patch.dict(main.in_memory_chats, {}, clear=True),
+            ):
+                res = main.build_chat_response(req)
+
+            self.assertIn("Recovered via agy", res["reply"])
+            self.assertEqual(len(claude_cmds), 1)
+            self.assertEqual(len(agy_cmds), 1)
+            claude_add_dirs = [claude_cmds[0][i + 1] for i, t in enumerate(claude_cmds[0][:-1]) if t == "--add-dir"]
+            self.assertIn(os.path.abspath(media_dir), claude_add_dirs)
+            agy_add_dirs = [agy_cmds[0][i + 1] for i, t in enumerate(agy_cmds[0][:-1]) if t == "--add-dir"]
+            self.assertIn(os.path.abspath(media_dir), agy_add_dirs)
+            agy_prompt = agy_cmds[0][agy_cmds[0].index("--print") + 1]
+            self.assertIn(f"[Attached Image File: {os.path.normpath(img_path)}]", agy_prompt)
+            self.assertNotIn("![Attached Image](file://", agy_prompt)
+
+    def test_run_agy_cli_sanitizes_history_file_uri_markdown_and_adds_history_media_dir(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            workspace_dir = os.path.join(tmp_dir, "ws")
+            old_media_dir = os.path.join(tmp_dir, "old_brain")
+            os.makedirs(workspace_dir, exist_ok=True)
+            os.makedirs(old_media_dir, exist_ok=True)
+            old_img = os.path.join(old_media_dir, "media__old.png")
+            with open(old_img, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n")
+            old_uri = main._to_local_file_uri(old_img)
+
+            captured = {}
+
+            def fake_agy_cmd(cmd, cwd, **kwargs):
+                captured["cmd"] = list(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="Follow-up ok", stderr="")
+
+            prior_chats = {
+                "migrated_cid": [
+                    {"role": "user", "content": f"![Attached Image]({old_uri})\n\nCheck first image"},
+                    {"role": "assistant", "content": "Checked."},
+                ]
+            }
+            with (
+                mock.patch.object(main, "resolve_project_directory", return_value=workspace_dir),
+                mock.patch.object(main, "get_existing_db_ids", return_value=set()),
+                mock.patch.object(main, "run_agy_command", side_effect=fake_agy_cmd),
+                mock.patch.dict(main.in_memory_chats, prior_chats, clear=True),
+            ):
+                reply, _ = main.run_agy_cli(
+                    message="Compare with previous turn",
+                    model_ui_name="Gemini 4 Carbon (High)",
+                    conversation_id="migrated_cid",
+                    target="Sandbox",
+                    workspace="KookAI",
+                )
+
+            self.assertEqual(reply, "Follow-up ok")
+            cmd = captured["cmd"]
+            prompt_arg = cmd[cmd.index("--print") + 1]
+            self.assertNotIn("file://", prompt_arg)
+            self.assertIn(f"[Attached Image File: {os.path.normpath(old_img)}]", prompt_arg)
+            add_dirs = [cmd[i + 1] for i, t in enumerate(cmd[:-1]) if t == "--add-dir"]
+            self.assertIn(os.path.abspath(old_media_dir), add_dirs)
+
+    def test_claude_qwen_and_codex_builders_handle_media_dirs_and_non_image_filtering(self):
+        import claude_backend
+        import codex_backend
+        import qwen_backend
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            media_dir = os.path.join(tmp_dir, "media")
+            os.makedirs(media_dir, exist_ok=True)
+            claude_cmd = claude_backend.build_claude_command(
+                "claude",
+                "hi",
+                "Sonnet 5.5",
+                target="Sandbox",
+                add_dirs=[media_dir, media_dir],
+            )
+            self.assertEqual(claude_cmd.count("--add-dir"), 1)
+            self.assertIn(os.path.abspath(media_dir), claude_cmd)
+
+            local_claude_cmd = claude_backend.build_local_claude_command(
+                "claude",
+                "hi",
+                "qwen4",
+                target="Sandbox",
+                add_dirs=[media_dir],
+            )
+            self.assertIn("--add-dir", local_claude_cmd)
+            self.assertIn(os.path.abspath(media_dir), local_claude_cmd)
+
+            qwen_cmd = qwen_backend.build_qwen_command(
+                "qwen",
+                "hi",
+                "qwen4",
+                "http://127.0.0.1:8099/v1",
+                target="Sandbox",
+                add_dirs=[media_dir],
+            )
+            self.assertIn("--add-dir", qwen_cmd)
+            self.assertIn(os.path.abspath(media_dir), qwen_cmd)
+
+            codex_cmd = codex_backend.build_codex_command(
+                "codex",
+                "hi",
+                "5.6 Sol",
+                target="Sandbox",
+                image_paths=["C:/tmp/photo.png", "C:/tmp/report.pdf"],
+            )
+            self.assertIn("C:/tmp/photo.png", codex_cmd)
+            self.assertNotIn("C:/tmp/report.pdf", codex_cmd)
+
+    def test_direct_local_llm_supports_vision_image_url_and_rejects_text_only_models(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            img_path = os.path.join(tmp_dir, "pixel.png")
+            raw_png = b"\x89PNG\r\n\x1a\nfake"
+            with open(img_path, "wb") as f:
+                f.write(raw_png)
+
+            vision_model = {
+                "id": "local-vision",
+                "label": "Qwen VL (Local)",
+                "provider": "local",
+                "cli_model": "local/qwen-vl",
+                "enabled": True,
+                "capabilities": {"thinking": False, "vision": True},
+            }
+            text_only_model = {
+                "id": "local-text",
+                "label": "Qwen Text (Local)",
+                "provider": "local",
+                "cli_model": "local/qwen-text",
+                "enabled": True,
+                "capabilities": {"thinking": False, "vision": False},
+            }
+            catalog = {"models": [vision_model, text_only_model], "default_model": "local-vision"}
+
+            with (
+                mock.patch.object(main, "load_runtime_model_catalog", return_value=catalog),
+                mock.patch.object(main, "should_use_claude_local_harness", return_value=False),
+                mock.patch.object(main, "should_use_dsh_harness", return_value=False),
+                mock.patch.object(main, "should_use_qwen_harness", return_value=False),
+                mock.patch.object(main, "resolve_local_connection", return_value=("http://127.0.0.1:8099/v1", "")),
+                mock.patch.object(main, "complete_local", return_value="Saw green pixel") as mock_complete,
+                mock.patch.dict(main.in_memory_chats, {}, clear=True),
+            ):
+                reply, _ = main.run_local_llm(
+                    "Describe image",
+                    "local-vision",
+                    "conv_vis_1",
+                    "KookAI",
+                    image_paths=[img_path],
+                )
+                self.assertEqual(reply, "Saw green pixel")
+                sent_messages = mock_complete.call_args.args[1]
+                user_blocks = sent_messages[-1]["content"]
+                self.assertIsInstance(user_blocks, list)
+                self.assertEqual(user_blocks[0], {"type": "text", "text": "Describe image"})
+                self.assertTrue(
+                    user_blocks[1]["image_url"]["url"].startswith("data:image/png;base64,")
+                )
+
+                with self.assertRaisesRegex(ValueError, "supports text chat only"):
+                    main.run_local_llm(
+                        "Describe image",
+                        "local-text",
+                        "conv_txt_1",
+                        "KookAI",
+                        image_paths=[img_path],
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()

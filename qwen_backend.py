@@ -152,6 +152,7 @@ def build_qwen_command(
     base_url: str,
     target: str = "Sandbox",
     conversation_id: Optional[str] = None,
+    add_dirs: Optional[list[str]] = None,
 ) -> list[str]:
     del prompt  # Prompts are deliberately sent over stdin, never argv.
     command = [
@@ -171,6 +172,17 @@ def build_qwen_command(
     session_id = qwen_session_id(conversation_id)
     if session_id:
         command.extend(["--resume", session_id])
+    seen_dirs: set[str] = set()
+    for raw_dir in add_dirs or ():
+        clean_dir = str(raw_dir or "").strip()
+        if not clean_dir:
+            continue
+        norm_dir = os.path.abspath(clean_dir)
+        norm_key = os.path.normcase(norm_dir)
+        if norm_key in seen_dirs:
+            continue
+        seen_dirs.add(norm_key)
+        command.extend(["--add-dir", norm_dir])
     if os.name == "nt" and os.path.splitext(qwen_path)[1].lower() in {".cmd", ".bat"}:
         command = ["cmd.exe", "/d", "/s", "/c", *command]
     return command

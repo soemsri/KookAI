@@ -29,6 +29,51 @@ DEFAULT_DSH_MAX_TOKENS = 8192
 DEFAULT_DSH_STREAM_IDLE_TIMEOUT_MS = 1800000
 DEFAULT_DSH_REASONING_EFFORT = "low"
 VALID_DSH_REASONING_EFFORTS = {"low", "medium", "high", "xhigh"}
+TRUTHY_DSH_ENV_VALUES = {"1", "true", "yes", "on"}
+
+# Lightweight local harness profile (enabled for local endpoints via
+# KOOKAI_DSH_LITE_HARNESS=1): keeps all core workspace file, search, shell, job,
+# web_fetch, and todo tools while disabling multi-agent subagent/team
+# orchestration, cloud-only DeepSeek web/account/telemetry plugins, and global
+# skill / 64KB instruction dumps that consume >11K tokens and >4s boot time
+# before turn 1 begins.
+LITE_DSH_DISABLED_PLUGIN_IDS = (
+    "agent-instructions",
+    "skill",
+    "skill-filesystem",
+    "tool-skill",
+    "subagent",
+    "subagent-spawn-in-process",
+    "subagent-fork-in-process",
+    "tool-subagent",
+    "tool-subagent-fork",
+    "tool-subagent-control",
+    "agent-team",
+    "tool-agent-team",
+    "ptc-runtime",
+    "workflow-ptc",
+    "tool-workflow",
+    "goal",
+    "goal-round-driver",
+    "command-goal",
+    "tool-goal",
+    "plan-mode",
+    "web-search-deepseek",
+    "web-deepseek-api",
+    "llm-deepseek",
+    "llm-deepseek-account",
+    "plugin-package-inventory-deepseek",
+    "mcp-resources",
+    "otel",
+    "session-telemetry-otel",
+)
+LITE_DSH_PERSONA_PREFIX = "You are a coding agent powered by the {{model}} model."
+LITE_DSH_PERSONA_SUFFIX = (
+    "Respond directly to the user in the same language they used unless asked otherwise. "
+    "Never output internal monologue, self-talk, or repeated planning sentences in assistant "
+    "messages. For greetings or direct conversational questions that do not require inspecting "
+    "or modifying workspace files, reply immediately without calling tools."
+)
 
 
 def dsh_session_id(conversation_id: Optional[str]) -> Optional[str]:
@@ -145,6 +190,23 @@ def dsh_permission_mode(target: str = "Sandbox") -> str:
     return "workspace-write"
 
 
+def _resolve_windows_node_dsh_launcher(dsh_path: str) -> Optional[list[str]]:
+    """Bypass cmd.exe + npm .cmd shim when the underlying @deepseek-ai/dsh entry exists."""
+    if os.name != "nt" or os.path.splitext(dsh_path)[1].lower() not in {".cmd", ".bat"}:
+        return None
+    shim_dir = os.path.dirname(os.path.abspath(dsh_path))
+    bin_js = os.path.join(
+        shim_dir, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"
+    )
+    if not os.path.isfile(bin_js):
+        return None
+    sibling_node = os.path.join(shim_dir, "node.exe")
+    node_exe = sibling_node if os.path.isfile(sibling_node) else shutil.which("node")
+    if not node_exe or not os.path.isfile(node_exe):
+        return None
+    return [os.path.abspath(node_exe), os.path.realpath(bin_js)]
+
+
 def build_dsh_command(
     dsh_path: str,
     patch_path: str,
@@ -153,8 +215,9 @@ def build_dsh_command(
     add_dirs: Optional[list[str]] = None,
 ) -> list[str]:
     """Build a headless DeepSeek Harness command that reads the task from stdin."""
+    direct_launcher = _resolve_windows_node_dsh_launcher(dsh_path)
     command = [
-        dsh_path,
+        *(direct_launcher if direct_launcher is not None else [dsh_path]),
         "--profile",
         "headless",
         "--patch",
@@ -179,7 +242,11 @@ def build_dsh_command(
         seen_dirs.add(norm_dir)
         command.extend(["--add-dir", norm_dir])
     command.append("-")
-    if os.name == "nt" and os.path.splitext(dsh_path)[1].lower() in {".cmd", ".bat"}:
+    if (
+        direct_launcher is None
+        and os.name == "nt"
+        and os.path.splitext(dsh_path)[1].lower() in {".cmd", ".bat"}
+    ):
         command = ["cmd.exe", "/d", "/s", "/c", *command]
     return command
 
@@ -219,6 +286,11 @@ def build_dsh_environment(
     env = os.environ.copy()
     env[DSH_LOCAL_API_KEY_ENV] = (api_key or "").strip() or "local"
     env["NO_BROWSER"] = "1"
+    env.setdefault("DSH_TELEMETRY_DISABLED", "1")
+    compile_cache_opt = str(env.get("KOOKAI_DSH_COMPILE_CACHE", "") or "").strip().lower()
+    if compile_cache_opt not in {"0", "false", "no", "off", "none"}:
+        default_cache_dir = os.path.join(tempfile.gettempdir(), "kookai-dsh-compile-cache")
+        env.setdefault("NODE_COMPILE_CACHE", default_cache_dir)
 
     bypass_hosts = ["127.0.0.1", "localhost"]
     parsed_host = urllib.parse.urlsplit(base_url or "").hostname
@@ -293,6 +365,14 @@ def _is_qwen4_model(raw_model_id: str) -> bool:
     return "qwen4" in (raw_model_id or "").lower()
 
 
+def _clean_affinity_session_id(session_id: Optional[str]) -> str:
+    raw = str(session_id or "").strip()
+    if not raw:
+        return ""
+    cleaned = "".join(ch for ch in raw if 32 <= ord(ch) < 127)
+    return cleaned[:128]
+
+
 def build_dsh_patch_document(
     base_url: str,
     raw_model_id: str,
@@ -300,11 +380,18 @@ def build_dsh_patch_document(
     thinking: Optional[bool] = None,
     vision: Optional[bool] = None,
     env: Optional[dict[str, str]] = None,
+    session_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Build the DeepSeek Harness `--patch` overlay for a local OpenAI-compatible model."""
-    from local_backend import model_id_suggests_vision, resolve_local_vision_override
+    from local_backend import (
+        model_id_suggests_vision,
+        resolve_local_thinking_override,
+        resolve_local_vision_override,
+    )
 
     source_env = env if env is not None else os.environ
+    thinking_override = resolve_local_thinking_override(source_env)
+    effective_thinking = False if thinking_override is False else thinking
     is_ds_v4 = _is_deepseek_v4_model(raw_model_id)
     is_magnitude = _is_magnitude_local_model(base_url, raw_model_id)
     is_qwen4 = _is_qwen4_model(raw_model_id)
@@ -399,14 +486,16 @@ def build_dsh_patch_document(
             "high": "high",
         }
         default_model["reasoningEffort"] = (
-            (effort if thinking else "off") if thinking is not None else effort
+            (effort if effective_thinking else "off")
+            if effective_thinking is not None
+            else effort
         )
     else:
         compat = {"supportsStore": False}
         if is_magnitude or is_qwen4:
             compat["supportsDeveloperRole"] = False
             compat["maxTokensField"] = "max_tokens"
-        if thinking is not None:
+        if effective_thinking is not None:
             compat["supportsReasoningEffort"] = True
             compat["thinkingFormat"] = thinking_format
             if is_magnitude:
@@ -431,7 +520,7 @@ def build_dsh_patch_document(
                     "medium": "medium",
                     "high": "high",
                 }
-            default_model["reasoningEffort"] = effort if thinking else "off"
+            default_model["reasoningEffort"] = effort if effective_thinking else "off"
 
     provider_config: dict[str, Any] = {
         "displayName": "KookAI Local",
@@ -442,6 +531,9 @@ def build_dsh_patch_document(
         "compat": compat,
         "models": [model_entry],
     }
+    clean_sid = _clean_affinity_session_id(session_id)
+    if clean_sid:
+        provider_config["headers"] = {"X-Session-Id": clean_sid}
     if default_max_tokens is not None:
         provider_config["defaultContextWindow"] = context_window
         provider_config["defaultMaxTokens"] = default_max_tokens
@@ -489,6 +581,16 @@ def build_dsh_patch_document(
     if compaction_retries is not None:
         compaction_config["compactionRetries"] = compaction_retries
         compaction_config["maxOverflowRetries"] = compaction_retries
+    if compaction_config and "headroomTokens" not in compaction_config:
+        # dsh-compaction-basic defaults headroomTokens to 65536, which throws
+        # TargetPressureConfigError and disables auto-compaction whenever
+        # (contextWindow - reservedCompletionTokens) <= 65536 (e.g. 32K/64K local models).
+        effective_max_tokens = default_max_tokens if default_max_tokens is not None else max_tokens
+        message_budget = context_window - effective_max_tokens
+        if 1024 < message_budget <= 65536:
+            compaction_config["headroomTokens"] = max(
+                1024, min(context_window // 8, message_budget // 2)
+            )
     if compaction_config:
         patch_entries.append({"id": "compaction-basic", "config": compaction_config})
 
@@ -505,6 +607,29 @@ def build_dsh_patch_document(
     if pruner_config:
         patch_entries.append({"id": "tool-result-pruner", "config": pruner_config})
 
+    spill_inline_tokens = _optional_int_env(source_env, "KOOKAI_DSH_SPILL_MAX_INLINE_TOKENS")
+    if spill_inline_tokens is not None:
+        patch_entries.append(
+            {"id": "spill-policy", "config": {"maxInlineTokens": spill_inline_tokens}}
+        )
+
+    lite_harness = (
+        str(source_env.get("KOOKAI_DSH_LITE_HARNESS", "") or "").strip().lower()
+        in TRUTHY_DSH_ENV_VALUES
+    )
+    if lite_harness:
+        for plugin_id in LITE_DSH_DISABLED_PLUGIN_IDS:
+            patch_entries.append({"id": plugin_id, "disabled": True})
+        patch_entries.append(
+            {
+                "id": "system-prompt",
+                "config": {
+                    "personaPrefix": LITE_DSH_PERSONA_PREFIX,
+                    "personaSuffix": LITE_DSH_PERSONA_SUFFIX,
+                },
+            }
+        )
+
     return patch_entries
 
 
@@ -516,6 +641,7 @@ def dsh_patch_file(
     thinking: Optional[bool] = None,
     vision: Optional[bool] = None,
     env: Optional[dict[str, str]] = None,
+    session_id: Optional[str] = None,
 ):
     """Write a temporary JSON-in-YAML `--patch` file and clean it up after invocation."""
     patch_doc = build_dsh_patch_document(
@@ -524,6 +650,7 @@ def dsh_patch_file(
         thinking=thinking,
         vision=vision,
         env=env,
+        session_id=session_id,
     )
     with tempfile.TemporaryDirectory(prefix="kookai-dsh-patch-") as directory:
         patch_path = Path(directory) / "patch.yml"
@@ -558,6 +685,7 @@ def parse_dsh_stream_json(output: str) -> dict[str, Any]:
     """Parse newline-delimited JSON output from `dsh --profile headless --json`."""
     session_id: Optional[str] = None
     final_message = ""
+    stop_reason: Optional[str] = None
     text_parts: list[str] = []
     errors: list[str] = []
     seen_errors: set[str] = set()
@@ -572,6 +700,13 @@ def parse_dsh_stream_json(output: str) -> dict[str, Any]:
         if clean and clean not in seen_errors:
             seen_errors.add(clean)
             errors.append(clean)
+
+    def record_reason(reason: Any) -> None:
+        nonlocal stop_reason
+        if isinstance(reason, dict):
+            kind = str(reason.get("kind") or "").strip()
+            if kind:
+                stop_reason = kind
 
     for raw_line in (output or "").splitlines():
         line = raw_line.strip()
@@ -605,11 +740,13 @@ def parse_dsh_stream_json(output: str) -> dict[str, Any]:
             final_text = event.get("text")
             if isinstance(final_text, str) and final_text:
                 final_message = final_text
+            record_reason(event.get("reason"))
             record_error(_format_dsh_reason_error(event.get("reason")))
             in_tok, out_tok = extract_usage_token_counts(event.get("usage"))
             if out_tok is not None:
                 fallback_usage = (in_tok, out_tok)
         elif event_type == "status" and event.get("phase") == "turn_end":
+            record_reason(event.get("reason"))
             record_error(_format_dsh_reason_error(event.get("reason")))
             in_tok, out_tok = extract_usage_token_counts(event.get("usage"))
             if out_tok is not None:
@@ -633,9 +770,55 @@ def parse_dsh_stream_json(output: str) -> dict[str, Any]:
     return {
         "session_id": session_id,
         "final_message": final_message,
+        "stop_reason": stop_reason,
         "errors": errors,
         "usage": usage_summary,
     }
+
+
+def is_dsh_max_tokens_result(parsed: Optional[dict[str, Any]], stderr_text: str = "") -> bool:
+    """Return True when a DSH run terminated solely because it hit `max-tokens`."""
+    if not isinstance(parsed, dict):
+        return False
+    if (stderr_text or "").strip():
+        # Ignore benign reasoning stderr lines (`dsh: reasoning:`) if any; real CLI
+        # fatal errors emit `dsh: <message>` without `stop_reason == "max-tokens"`.
+        non_reasoning_stderr = [
+            ln.strip()
+            for ln in (stderr_text or "").splitlines()
+            if ln.strip() and not ln.strip().startswith("dsh: reasoning:")
+        ]
+        if non_reasoning_stderr and parsed.get("stop_reason") != "max-tokens":
+            return False
+    errors = [str(e).strip() for e in (parsed.get("errors") or ()) if str(e).strip()]
+    if parsed.get("stop_reason") == "max-tokens":
+        return not errors or errors == ["max-tokens"]
+    return errors == ["max-tokens"]
+
+
+def is_degenerate_repetition(text: str) -> bool:
+    """Detect contiguous greedy token-repetition loops at the tail of an output.
+
+    A greedy decoding loop with period `L` produces `... + P + P + P + P + P[:cut]`
+    (even when truncated mid-sentence at `max_tokens`), which satisfies the exact
+    shift identity `tail[-span:] == tail[-span - L : -L]` up to the final byte.
+    """
+    cleaned = (text or "").strip()
+    if len(cleaned) < 160:
+        return False
+
+    tail = cleaned[-3000:]
+    n = len(tail)
+    max_period = min(600, n // 4)
+    for period in range(8, max_period + 1):
+        # Require at least 4 full periods (comparison span = 3 * period) and >= 120
+        # shifted characters so normal markdown dividers or short lists never match.
+        span = max(120, 3 * period)
+        if span + period > n:
+            continue
+        if tail[-span:] == tail[-span - period : -period]:
+            return True
+    return False
 
 
 def classify_dsh_progress_line(source: str, line: str) -> Optional[dict[str, str]]:
@@ -688,7 +871,13 @@ def classify_dsh_progress_line(source: str, line: str) -> Optional[dict[str, str
     if event_type in {"status", "final"}:
         if event_type == "status" and event.get("phase") != "turn_end":
             return None
-        reason_err = _format_dsh_reason_error(event.get("reason"))
+        reason = event.get("reason")
+        if isinstance(reason, dict) and reason.get("kind") == "max-tokens":
+            return {
+                "type": "progress",
+                "message": "DeepSeek Harness reached token limit; finalizing response...",
+            }
+        reason_err = _format_dsh_reason_error(reason)
         if reason_err:
             return {"type": "error", "message": reason_err[:500]}
     if event_type == "error":

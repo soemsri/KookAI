@@ -828,6 +828,149 @@ class DshIntegrationAndRoutingTests(unittest.TestCase):
         )
         self.assertEqual(rows_off[2]["config"]["reasoningEffort"], "off")
 
+    def test_dsh_patch_auto_clamps_compaction_headroom_for_32k_and_supports_lite_harness(self):
+        # Ambient .env may configure compaction ratios for a 256K GPU server without
+        # headroomTokens; a 32K local model must not inherit DSH's 65536 default headroom.
+        rows = dsh_backend.build_dsh_patch_document(
+            "http://127.0.0.1:8099/v1",
+            "Qwen/Qwen4-35B-A3B",
+            thinking=None,
+            vision=True,
+            env={
+                "KOOKAI_DSH_CONTEXT_WINDOW": "32768",
+                "KOOKAI_DSH_DEFAULT_MAX_TOKENS": "4096",
+                "KOOKAI_DSH_COMPACTION_THRESHOLD_RATIO": "0.78",
+                "KOOKAI_DSH_SPILL_MAX_INLINE_TOKENS": "4096",
+                "KOOKAI_DSH_LITE_HARNESS": "1",
+            },
+        )
+        # Preserve canonical row indices 0..2 for existing patch consumers.
+        self.assertEqual(rows[0]["id"], "session-title-llm")
+        self.assertEqual(rows[1]["id"], "llm-pi-ai")
+        self.assertEqual(rows[2]["id"], "agent-default-model")
+        by_id = {row["id"]: row for row in rows}
+        self.assertEqual(by_id["compaction-basic"]["config"]["headroomTokens"], 4096)
+        self.assertLess(
+            by_id["compaction-basic"]["config"]["headroomTokens"],
+            32768 - 4096,
+        )
+        self.assertEqual(by_id["spill-policy"]["config"], {"maxInlineTokens": 4096})
+        for plugin_id in dsh_backend.LITE_DSH_DISABLED_PLUGIN_IDS:
+            self.assertTrue(by_id[plugin_id]["disabled"])
+        self.assertIn("Never output internal monologue", by_id["system-prompt"]["config"]["personaSuffix"])
+
+    def test_max_tokens_detection_and_degenerate_repetition_classifier(self):
+        loop_sentence = (
+            "I'll respond with a friendly greeting and ask what they'd like to work on. "
+            "I'll keep it simple and not over-engineer this."
+        )
+        loop_text = "The user greeted me in Thai.\n\n" + "\n\n".join([loop_sentence] * 30)
+        self.assertTrue(dsh_backend.is_degenerate_repetition(loop_text))
+        self.assertTrue(
+            dsh_backend.is_degenerate_repetition(
+                loop_text + "\n\nI'll respond with a friendly greeting and ask what"
+            )
+        )
+
+        inline_loop = "Intro text. " + ("repeat this exact 40-character clause!! " * 25)
+        self.assertTrue(dsh_backend.is_degenerate_repetition(inline_loop))
+
+        valid_long_text = "\n\n".join(
+            f"Section {idx}: Explanation of module_{idx}.py covering error recovery, "
+            f"token budgeting, and canonical session persistence step {idx * 17}."
+            for idx in range(1, 35)
+        )
+        self.assertFalse(dsh_backend.is_degenerate_repetition(valid_long_text))
+
+        max_tok_stream = "\n".join(
+            [
+                json.dumps({"type": "session", "sessionId": "session-mt-1"}),
+                json.dumps({"type": "status", "phase": "turn_end", "turn": 2, "reason": {"kind": "max-tokens"}}),
+                json.dumps({"type": "final", "sessionId": "session-mt-1", "reason": {"kind": "max-tokens"}, "text": loop_text}),
+            ]
+        )
+        parsed_mt = dsh_backend.parse_dsh_stream_json(max_tok_stream)
+        self.assertEqual(parsed_mt["stop_reason"], "max-tokens")
+        self.assertTrue(dsh_backend.is_dsh_max_tokens_result(parsed_mt))
+        self.assertFalse(
+            dsh_backend.is_dsh_max_tokens_result(
+                {"stop_reason": "error", "errors": ["LLM_ERROR: 500"]},
+                "dsh: LLM_ERROR: 500",
+            )
+        )
+        progress_ev = dsh_backend.classify_dsh_progress_line(
+            "stdout",
+            json.dumps({"type": "final", "reason": {"kind": "max-tokens"}, "text": "partial"}),
+        )
+        self.assertEqual(progress_ev["type"], "progress")
+
+    def test_dsh_patch_session_affinity_header_thinking_override_and_dgx_isolation(self):
+        import dgx1214_backend
+
+        rows = dsh_backend.build_dsh_patch_document(
+            "http://192.168.1.193:8082/v1",
+            "Qwen4-35B-A3B",
+            thinking=True,
+            vision=True,
+            env={"KOOKAI_LOCAL_THINKING": "0", "KOOKAI_DSH_LITE_HARNESS": "1"},
+            session_id="session-affinity-99\r\n",
+        )
+        by_id = {row["id"]: row for row in rows}
+        provider = by_id["llm-pi-ai"]["config"]["providers"][dsh_backend.DSH_LOCAL_PROVIDER_ID]
+        self.assertEqual(provider["headers"], {"X-Session-Id": "session-affinity-99"})
+        # KOOKAI_LOCAL_THINKING=0 forces reasoningEffort="off" instead of omitting it.
+        self.assertEqual(by_id["agent-default-model"]["config"]["reasoningEffort"], "off")
+
+        # Ambient KOOKAI_DSH_LITE_HARNESS=1 tuned for Qwen4 must NOT leak into DGX 1214.
+        dgx_merged = dgx1214_backend.dsh_env({"KOOKAI_DSH_LITE_HARNESS": "1"})
+        self.assertEqual(dgx_merged["KOOKAI_DSH_LITE_HARNESS"], "0")
+        dgx_rows = dsh_backend.build_dsh_patch_document(
+            "http://127.0.0.1:59000/v1",
+            "DeepSeek-V4.1-Flash-1214-Uncensored",
+            thinking=True,
+            vision=True,
+            env=dgx_merged,
+        )
+        dgx_ids = {row["id"] for row in dgx_rows}
+        self.assertNotIn("tool-subagent", dgx_ids)
+
+    def test_windows_direct_node_launcher_and_compile_cache_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shim = os.path.join(tmp, "dsh.cmd")
+            with open(shim, "w", encoding="utf-8") as fh:
+                fh.write("@echo off\n")
+            bin_dir = os.path.join(tmp, "node_modules", "@deepseek-ai", "dsh", "lib")
+            os.makedirs(bin_dir, exist_ok=True)
+            bin_js = os.path.join(bin_dir, "bin.js")
+            with open(bin_js, "w", encoding="utf-8") as fh:
+                fh.write("// dsh bin\n")
+            fake_node = os.path.join(tmp, "node.exe")
+            with open(fake_node, "w", encoding="utf-8") as fh:
+                fh.write("MZ")
+
+            with mock.patch.object(dsh_backend.os, "name", "nt"):
+                cmd_direct = dsh_backend.build_dsh_command(shim, "/tmp/patch.yml", target="Real")
+                self.assertEqual(cmd_direct[0], os.path.abspath(fake_node))
+                self.assertEqual(cmd_direct[1], os.path.realpath(bin_js))
+                self.assertNotIn("cmd.exe", cmd_direct)
+
+                # Custom/mock .cmd without @deepseek-ai/dsh falls back to cmd.exe
+                bare_shim = os.path.join(tmp, "custom.cmd")
+                with open(bare_shim, "w", encoding="utf-8") as fh:
+                    fh.write("@echo off\n")
+                os.unlink(bin_js)
+                cmd_fallback = dsh_backend.build_dsh_command(
+                    bare_shim, "/tmp/patch.yml", target="Sandbox"
+                )
+                self.assertEqual(cmd_fallback[:4], ["cmd.exe", "/d", "/s", "/c"])
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NODE_COMPILE_CACHE", None)
+            os.environ.pop("DSH_TELEMETRY_DISABLED", None)
+            env = dsh_backend.build_dsh_environment("http://127.0.0.1:8082/v1", "Qwen4-35B-A3B")
+            self.assertEqual(env["DSH_TELEMETRY_DISABLED"], "1")
+            self.assertTrue(env.get("NODE_COMPILE_CACHE"))
+
 
 if __name__ == "__main__":
     unittest.main()

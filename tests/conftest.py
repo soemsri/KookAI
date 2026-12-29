@@ -8,5 +8,5 @@ and enable it explicitly.
 """
 import os
 
-os.environ.setdefault("KOOKAI_DGX1214_ENABLED", "0")
-os.environ.setdefault("KOOKAI_VELTRAQWEN4_ENABLED", "0")
+os.environ["KOOKAI_DGX1214_ENABLED"] = "0"
+os.environ["KOOKAI_VELTRAQWEN4_ENABLED"] = "0"

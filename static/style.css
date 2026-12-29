@@ -3206,19 +3206,27 @@ body {
   opacity: 1;
 }
 
-/* Workspace Dropdown Multi-Select */
+/* Workspace Dropdown Multi-Select & Add Folder */
 .workspace-dropdown-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border-color);
   margin-bottom: 4px;
+  flex-wrap: wrap;
+}
+
+.workspace-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .workspace-mode-switch-btn,
-.workspace-select-all-btn {
+.workspace-select-all-btn,
+.workspace-add-folder-btn {
   background: transparent;
   border: 1px solid var(--border-color);
   border-radius: 6px;
@@ -3227,6 +3235,154 @@ body {
   font-weight: 600;
   color: var(--text-secondary);
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.workspace-add-folder-btn {
+  border-color: var(--accent-color);
+  color: var(--accent-color);
+  background-color: var(--accent-light);
+  margin-left: auto;
+}
+
+.workspace-add-folder-btn:hover {
+  filter: brightness(0.96);
+}
+
+.workspace-add-folder-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.workspace-custom-remove-btn {
+  margin-left: auto;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.dropdown-item:hover .workspace-custom-remove-btn,
+.workspace-custom-remove-btn:focus {
+  opacity: 1;
+}
+
+.workspace-custom-remove-btn:hover {
+  color: var(--status-red);
+  background-color: rgba(239, 68, 68, 0.12);
+}
+
+/* Add Folder Modal */
+.add-folder-modal-card {
+  max-width: 480px;
+}
+
+.add-folder-modal-body {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.add-folder-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 4px;
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+}
+
+.add-folder-tab-btn {
+  flex: 1;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.add-folder-tab-btn.active {
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.add-folder-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.add-folder-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.add-folder-field label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.add-folder-optional {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.add-folder-path-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.add-folder-path-row .settings-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.add-folder-help {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.add-folder-help code {
+  font-family: "Fira Code", monospace;
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background-color: var(--bg-secondary);
+}
+
+.add-folder-error {
+  font-size: 12.5px;
+  color: var(--status-red);
+  background-color: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.add-folder-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .workspace-mode-switch-btn.active {
