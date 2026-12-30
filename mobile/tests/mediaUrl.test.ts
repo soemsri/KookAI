@@ -71,4 +71,16 @@ assertEqual(
   'getMediaType heif',
 );
 
+// 7. getMediaType classifies Windows-encoded WAV and OPUS /api/media URLs as audio
+assertEqual(
+  getMediaType('https://host.example.com/api/media/realistic-car-demo.wav?path=D%3A%5CGemini%5CProject%5CTornRacing%5Cpreviews%5Crealistic-car-demo.wav'),
+  'audio',
+  'getMediaType Windows wav',
+);
+assertEqual(
+  getMediaType('https://host.example.com/api/media/voice.opus?path=C%3A%2Fvoice.opus'),
+  'audio',
+  'getMediaType opus',
+);
+
 console.log('All mediaUrl tests passed.');

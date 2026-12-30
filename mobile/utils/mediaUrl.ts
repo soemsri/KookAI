@@ -26,7 +26,7 @@ export const getMediaType = (url: string): MediaKind => {
   if (['mp4', 'mov', 'm4v', '3gp', 'avi', 'mkv', 'webm'].includes(ext || '')) {
     return 'video';
   }
-  if (['mp3', 'm4a', 'wav', 'aac', 'ogg', 'flac'].includes(ext || '')) {
+  if (['mp3', 'm4a', 'wav', 'aac', 'ogg', 'oga', 'opus', 'flac', 'weba'].includes(ext || '')) {
     return 'audio';
   }
   return 'document';

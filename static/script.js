@@ -2192,6 +2192,20 @@ document.addEventListener("DOMContentLoaded", () => {
     return /\.(mp4|webm|mov|m4v|3gp|avi|mkv)(?:[?#]|$)/i.test(candidate);
   }
 
+  function isAudioMediaSource(src) {
+    if (!src) return false;
+    const normalized = resolveHostMediaSource(src);
+    let candidate = normalized;
+    try {
+      const parsed = new URL(normalized, window.location.href);
+      const pathParam = parsed.searchParams.get("path");
+      if (pathParam) candidate = pathParam;
+    } catch (e) {
+      // Keep the original source when it is not a valid URL yet.
+    }
+    return /\.(mp3|m4a|wav|aac|ogg|oga|opus|flac|weba)(?:[?#]|$)/i.test(candidate);
+  }
+
   function getCanonicalMediaKey(src) {
     if (!src) return "";
     let value = resolveHostMediaSource(src).trim();
@@ -2208,14 +2222,28 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function createInlineAudioElement(src) {
+    const audio = document.createElement("audio");
+    audio.className = "message-audio";
+    audio.controls = true;
+    audio.preload = "metadata";
+    audio.src = src;
+    audio.setAttribute("aria-label", "Audio attachment");
+    return audio;
+  }
+
   function upgradeInlineVideoImages(container) {
     const seenVideos = new Set();
+    const seenAudios = new Set();
     const companionImgVideoKeys = new Set();
+    const companionImgAudioKeys = new Set();
 
     container.querySelectorAll("img[src]").forEach((img) => {
       const src = resolveHostMediaSource(img.getAttribute("src") || "");
       if (isVideoMediaSource(src)) {
         companionImgVideoKeys.add(getCanonicalMediaKey(src));
+      } else if (isAudioMediaSource(src)) {
+        companionImgAudioKeys.add(getCanonicalMediaKey(src));
       }
     });
 
@@ -2223,6 +2251,29 @@ document.addEventListener("DOMContentLoaded", () => {
       const sourceAttribute = element.tagName === "A" ? "href" : "src";
       const originalSrc = element.getAttribute(sourceAttribute) || "";
       const src = resolveHostMediaSource(originalSrc);
+
+      if (isAudioMediaSource(src)) {
+        const key = getCanonicalMediaKey(src);
+        if (element.tagName === "A") {
+          element.setAttribute("href", src);
+          element.setAttribute("target", "_blank");
+          element.setAttribute("rel", "noopener noreferrer");
+          if (companionImgAudioKeys.has(key) || seenAudios.has(key)) {
+            return;
+          }
+          seenAudios.add(key);
+          element.insertAdjacentElement("afterend", createInlineAudioElement(src));
+          return;
+        }
+        if (seenAudios.has(key)) {
+          element.remove();
+          return;
+        }
+        seenAudios.add(key);
+        element.replaceWith(createInlineAudioElement(src));
+        return;
+      }
+
       if (!isVideoMediaSource(src)) {
         if (src !== originalSrc) element.setAttribute(sourceAttribute, src);
         return;

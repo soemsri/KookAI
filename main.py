@@ -9637,13 +9637,27 @@ def rewrite_local_media_links(reply: str) -> str:
     return bare_file_uri_re.sub(replace_bare_file_uri, rewritten)
 
 
+_AUDIO_MEDIA_TYPES = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".flac": "audio/flac",
+    ".weba": "audio/webm",
+}
+
+
 @app.get("/api/media")
 async def get_media(path: str, request: Request):
     verify_authorization(request)
     resolved_path = is_allowed_media_path(path)
     if not resolved_path:
         raise HTTPException(status_code=404, detail="Media file not found")
-    return FileResponse(resolved_path)
+    ext = os.path.splitext(resolved_path)[1].lower()
+    return FileResponse(resolved_path, media_type=_AUDIO_MEDIA_TYPES.get(ext))
 
 
 @app.get("/api/media/{filename}")

@@ -141,6 +141,37 @@ class TunnelAccessPolicyTests(unittest.TestCase):
             f"![Generated video](/api/media/{os.path.basename(absolute_path)}?path={encoded_path})",
         )
 
+    def test_local_audio_file_uri_rewrites_and_serves_byte_ranges(self):
+        from fastapi.testclient import TestClient
+        import main as app_main
+
+        wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt " + (b"\x00" * 28)
+        fd, temp_path = tempfile.mkstemp(dir=os.getcwd(), suffix=".wav")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(wav_bytes)
+            absolute_path = os.path.realpath(temp_path)
+            file_uri = app_main._to_local_file_uri(absolute_path)
+            rewritten = rewrite_local_media_links(f"[realistic-car-demo.wav]({file_uri})")
+            expected_path = urllib.parse.quote(absolute_path, safe="")
+            expected_url = f"/api/media/{os.path.basename(absolute_path)}?path={expected_path}"
+            self.assertEqual(rewritten, f"[realistic-car-demo.wav]({expected_url})")
+
+            client = TestClient(app_main.app)
+            with mock.patch("main.verify_authorization", return_value=True):
+                full_resp = client.get(expected_url)
+                self.assertEqual(full_resp.status_code, 200)
+                self.assertTrue(full_resp.headers["content-type"].startswith("audio/wav"))
+                self.assertEqual(full_resp.content, wav_bytes)
+
+                range_resp = client.get(expected_url, headers={"Range": "bytes=0-15"})
+                self.assertEqual(range_resp.status_code, 206)
+                self.assertEqual(range_resp.headers.get("accept-ranges"), "bytes")
+                self.assertEqual(range_resp.content, wav_bytes[:16])
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
 
 
 if __name__ == "__main__":

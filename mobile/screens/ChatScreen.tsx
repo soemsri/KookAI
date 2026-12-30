@@ -782,77 +782,260 @@ const VideoPlayerView = ({ url, authToken }: { url: string; authToken?: string }
   );
 };
 
-const AudioPlayerView = ({ url, theme }: { url: string, theme: any }) => {
-  const [sound, setSound] = useState<Audio.Sound | null>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [position, setPosition] = useState(0);
-  const [duration, setDuration] = useState(0);
+const AudioPlayerView = ({
+  url,
+  authToken,
+  label,
+  theme,
+}: {
+  url: string;
+  authToken?: string;
+  label?: string;
+  theme: any;
+}) => {
+  const displayTitle = useMemo(() => {
+    let filename = '';
+    const pathMatch = url.match(/[?&]path=([^&]+)/);
+    if (pathMatch?.[1]) {
+      try {
+        filename = decodeURIComponent(pathMatch[1]).split(/[\\/]/).pop() || '';
+      } catch {
+        filename = pathMatch[1].split(/[\\/]/).pop() || '';
+      }
+    }
+    if (!filename) {
+      const rawSegment = url.split('?')[0]?.split('#')[0]?.split('/').pop() || '';
+      try {
+        filename = decodeURIComponent(rawSegment);
+      } catch {
+        filename = rawSegment;
+      }
+    }
+    const isVoiceNoteFile = /^(?:voice_\d+|media__\d+)(?:\.[a-z0-9]+)?$/i.test(filename);
+    const trimmedLabel = (label || '').trim();
+    if (trimmedLabel && !/^(?:audio|attached audio|generated audio)$/i.test(trimmedLabel) && !isVoiceNoteFile) {
+      return trimmedLabel;
+    }
+    if (filename && filename !== 'media' && !isVoiceNoteFile) {
+      return filename;
+    }
+    return 'Voice Recording';
+  }, [label, url]);
+
+  const source = useMemo(() => ({
+    uri: url,
+    contentType: 'progressive' as const,
+    useCaching: false,
+    headers: authToken && url.includes('/api/media')
+      ? { Authorization: `Bearer ${authToken}` }
+      : undefined,
+  }), [authToken, url]);
+
+  const player = useVideoPlayer(source, (audioPlayer) => {
+    audioPlayer.loop = false;
+  });
+  const statusEvent = useEvent(player, 'statusChange', {
+    status: player.status,
+    error: undefined,
+  });
+  const playingEvent = useEvent(player, 'playingChange', {
+    isPlaying: player.playing,
+  });
+  const sourceLoadEvent = useEvent(player, 'sourceLoad', null);
+  const status = statusEvent?.status ?? player.status;
+  const isPlaying = playingEvent?.isPlaying ?? player.playing;
+  const playerError = statusEvent?.error?.message;
+
+  const [positionSec, setPositionSec] = useState(0);
+  const [durationSec, setDurationSec] = useState(0);
+  const [hasReady, setHasReady] = useState(false);
+  const [pendingPlay, setPendingPlay] = useState(false);
+  const [trackWidth, setTrackWidth] = useState(0);
+  const endedRef = useRef(false);
 
   useEffect(() => {
-    return () => {
-      if (sound) {
-        sound.unloadAsync();
+    setPositionSec(0);
+    setDurationSec(0);
+    setHasReady(false);
+    setPendingPlay(false);
+    endedRef.current = false;
+  }, [url]);
+
+  useEffect(() => {
+    const loadedDur = Number(sourceLoadEvent?.duration);
+    if (Number.isFinite(loadedDur) && loadedDur > 0) {
+      setDurationSec(loadedDur);
+    }
+  }, [sourceLoadEvent]);
+
+  useEffect(() => {
+    if (status === 'readyToPlay') {
+      setHasReady(true);
+      const d = Number(player.duration);
+      if (Number.isFinite(d) && d > 0) {
+        setDurationSec(d);
       }
+    }
+    if (isPlaying || status === 'readyToPlay' || status === 'error') {
+      setPendingPlay(false);
+    }
+  }, [isPlaying, player, status]);
+
+  useEffect(() => {
+    try {
+      player.timeUpdateEventInterval = isPlaying ? 0.2 : 0;
+    } catch {}
+    return () => {
+      try {
+        player.timeUpdateEventInterval = 0;
+      } catch {}
     };
-  }, [sound]);
+  }, [isPlaying, player]);
+
+  useEventListener(player, 'timeUpdate', (payload) => {
+    if (Number.isFinite(payload?.currentTime) && payload.currentTime >= 0) {
+      setPositionSec(payload.currentTime);
+    }
+    const d = Number(player.duration);
+    if (Number.isFinite(d) && d > 0) {
+      setDurationSec(d);
+    }
+  });
+
+  useEventListener(player, 'playToEnd', () => {
+    endedRef.current = true;
+    try {
+      player.currentTime = 0;
+      player.pause();
+    } catch {}
+    setPositionSec(0);
+  });
 
   const handlePlayPause = async () => {
-    if (sound) {
-      if (isPlaying) {
-        await sound.pauseAsync();
-        setIsPlaying(false);
-      } else {
-        await sound.playAsync();
-        setIsPlaying(true);
-      }
-    } else {
+    if (status === 'error') {
+      endedRef.current = false;
+      setPositionSec(0);
+      setPendingPlay(true);
       try {
-        const { sound: newSound } = await Audio.Sound.createAsync(
-          { uri: url },
-          { shouldPlay: true },
-          onPlaybackStatusUpdate
-        );
-        setSound(newSound);
-        setIsPlaying(true);
-      } catch (err) {
-        Alert.alert("Error", "Could not play audio.");
+        await player.replaceAsync(source);
+        player.play();
+      } catch {
+        setPendingPlay(false);
       }
+      return;
     }
+    if (isPlaying) {
+      setPendingPlay(false);
+      player.pause();
+      return;
+    }
+    if (!hasReady && (status === 'loading' || status === 'idle')) {
+      setPendingPlay(true);
+    }
+    const reachedEnd =
+      endedRef.current ||
+      (hasReady && status === 'idle') ||
+      (effectiveDurationSec > 0 && positionSec >= effectiveDurationSec - 0.05);
+    endedRef.current = false;
+    if (reachedEnd) {
+      setPositionSec(0);
+      if (typeof (player as any).replay === 'function' && status !== 'loading') {
+        try {
+          player.replay();
+          return;
+        } catch {}
+      }
+      try {
+        player.currentTime = 0;
+      } catch {}
+    }
+    player.play();
   };
 
-  const onPlaybackStatusUpdate = (status: any) => {
-    if (status.isLoaded) {
-      setPosition(status.positionMillis);
-      setDuration(status.durationMillis || 0);
-      if (status.didJustFinish) {
-        setIsPlaying(false);
-        setPosition(0);
-      }
+  const effectiveDurationSec = useMemo(() => {
+    if (durationSec > 0) return durationSec;
+    const fromEvent = Number(sourceLoadEvent?.duration);
+    if (Number.isFinite(fromEvent) && fromEvent > 0) return fromEvent;
+    if (status === 'readyToPlay') {
+      const fromPlayer = Number(player.duration);
+      if (Number.isFinite(fromPlayer) && fromPlayer > 0) return fromPlayer;
     }
+    return 0;
+  }, [durationSec, player, sourceLoadEvent, status]);
+
+  const handleSeekTouch = (evt: any) => {
+    if (effectiveDurationSec <= 0 || trackWidth <= 0) return;
+    const touchX = evt?.nativeEvent?.locationX;
+    if (typeof touchX !== 'number' || !Number.isFinite(touchX)) return;
+    const ratio = Math.max(0, Math.min(1, touchX / trackWidth));
+    const nextTime = ratio * effectiveDurationSec;
+    endedRef.current = false;
+    setPositionSec(nextTime);
+    try {
+      player.currentTime = nextTime;
+    } catch {}
   };
 
-  const formatTime = (millis: number) => {
-    const totalSecs = Math.floor(millis / 1000);
-    const mins = Math.floor(totalSecs / 60);
-    const secs = totalSecs % 60;
+  const formatTimeSec = (seconds: number) => {
+    const safeSecs = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+    const mins = Math.floor(safeSecs / 60);
+    const secs = safeSecs % 60;
     return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
   };
 
-  const progress = duration > 0 ? position / duration : 0;
+  const progress = effectiveDurationSec > 0 ? Math.max(0, Math.min(1, positionSec / effectiveDurationSec)) : 0;
+  const showLoading =
+    (status === 'loading' && (isPlaying || pendingPlay)) ||
+    (pendingPlay && !hasReady && status !== 'error');
 
   return (
     <View style={[styles.audioPlayer, { backgroundColor: theme.bgSecondary, borderColor: theme.borderColor }]}>
-      <TouchableOpacity onPress={handlePlayPause} style={styles.audioPlayButton}>
-        <Text style={{ color: theme.accent, fontSize: 18 }}>{isPlaying ? '⏸' : '▶'}</Text>
+      {Platform.OS === 'web' && (
+        <VideoView
+          player={player}
+          nativeControls={false}
+          playsInline
+          style={styles.hiddenWebAudioBridge}
+        />
+      )}
+      <TouchableOpacity
+        onPress={() => void handlePlayPause()}
+        style={styles.audioPlayButton}
+        accessibilityRole="button"
+        accessibilityLabel={status === 'error' ? 'ลองเล่นเสียงใหม่' : isPlaying ? 'หยุดเสียงชั่วคราว' : 'เล่นเสียง'}
+      >
+        {showLoading ? (
+          <ActivityIndicator size="small" color={theme.accent} />
+        ) : (
+          <Text style={{ color: status === 'error' ? '#ef4444' : theme.accent, fontSize: 18 }}>
+            {status === 'error' ? '↻' : isPlaying ? '⏸' : '▶'}
+          </Text>
+        )}
       </TouchableOpacity>
       <View style={styles.audioInfo}>
-        <Text style={[styles.audioTitle, { color: theme.textPrimary }]}>Voice Recording</Text>
-        <View style={styles.progressBarBg}>
+        <Text style={[styles.audioTitle, { color: theme.textPrimary }]} numberOfLines={1}>
+          {displayTitle}
+        </Text>
+        <View
+          style={styles.progressBarBg}
+          onLayout={(evt) => setTrackWidth(evt?.nativeEvent?.layout?.width || 0)}
+          onStartShouldSetResponder={() => effectiveDurationSec > 0}
+          onResponderGrant={handleSeekTouch}
+          onResponderMove={handleSeekTouch}
+        >
           <View style={[styles.progressBarFill, { width: `${progress * 100}%`, backgroundColor: theme.accent }]} />
         </View>
-        <Text style={[styles.audioTime, { color: theme.textSecondary }]}>
-          {formatTime(position)} / {formatTime(duration)}
-        </Text>
+        {status === 'error' ? (
+          <TouchableOpacity onPress={() => void handlePlayPause()}>
+            <Text style={styles.audioErrorText} numberOfLines={1}>
+              {playerError ? `เล่นเสียงไม่สำเร็จ (${playerError}) · แตะเพื่อลองใหม่` : 'เล่นเสียงไม่สำเร็จ · แตะเพื่อลองใหม่'}
+            </Text>
+          </TouchableOpacity>
+        ) : (
+          <Text style={[styles.audioTime, { color: theme.textSecondary }]}>
+            {`${formatTimeSec(positionSec)} / ${formatTimeSec(effectiveDurationSec)}`}
+          </Text>
+        )}
       </View>
     </View>
   );
@@ -4147,8 +4330,15 @@ setQueuedPromptList(nextQueue);
               <VideoPlayerView key={idx} url={absoluteUrl} authToken={authToken || undefined} />
             );
           } else if (mediaType === 'audio') {
+            const rawLabel = match[0].match(/^!?\[([^\]]*)\]/)?.[1]?.trim();
             return (
-              <AudioPlayerView key={idx} url={absoluteUrl} theme={theme} />
+              <AudioPlayerView
+                key={idx}
+                url={absoluteUrl}
+                authToken={authToken || undefined}
+                label={rawLabel}
+                theme={theme}
+              />
             );
           } else {
             const filename = absoluteUrl.split('/').pop()?.split('?')[0] || 'attachment';
@@ -6057,6 +6247,17 @@ const styles = StyleSheet.create({
   },
   audioTime: {
     fontSize: 10,
+  },
+  audioErrorText: {
+    fontSize: 11,
+    color: '#ef4444',
+    fontWeight: '500',
+  },
+  hiddenWebAudioBridge: {
+    position: 'absolute',
+    width: 0,
+    height: 0,
+    opacity: 0,
   },
   documentContainer: {
     flexDirection: 'row',
