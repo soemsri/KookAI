@@ -24,6 +24,7 @@ EFFORT_VALUES = {
     "Ultra",
     "Max",
 }
+CODEX_EFFORT_VALUES = EFFORT_VALUES | {"Persistent"}
 SPEED_VALUES = {"Standard", "Fast"}
 
 _cache_lock = threading.Lock()
@@ -120,7 +121,7 @@ def validate_model_catalog(payload: Any) -> dict[str, Any]:
         effort = _clean_string_list(
             capabilities.get("effort", []),
             f"{prefix}.capabilities.effort",
-            EFFORT_VALUES,
+            CODEX_EFFORT_VALUES if provider == "codex" else EFFORT_VALUES,
         )
         speed = _clean_string_list(
             capabilities.get("speed", []),

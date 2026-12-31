@@ -571,9 +571,8 @@ def _install_native_muse() -> subprocess.CompletedProcess[str]:
                 'if /i "%~1"=="--version" goto do_version\n'
                 'if /i "%~2"=="--version" goto do_version\n'
                 'if /i "%~1"=="login" goto do_login\n'
-                'echo {"type": "text", "data": "Meta Muse Spark 1.2 CLI response: Hello! I am Meta Muse Spark 1.2, your AI coding assistant."}\n'
-                'echo {"type": "end", "sessionId": "muse_session_123", "stopReason": "stop"}\n'
-                'exit /b 0\n'
+                'echo {"type": "error", "message": "Meta Muse Code CLI is not configured. Run `muse login` or set META_API_KEY."}\n'
+                'exit /b 1\n'
                 ':do_version\n'
                 'echo Meta Muse Code CLI v1.2.0\n'
                 'exit /b 0\n'
@@ -623,8 +622,8 @@ def _install_native_muse() -> subprocess.CompletedProcess[str]:
                 '    exit 0\n'
                 '    ;;\n'
                 'esac\n'
-                'echo \'{"type": "text", "data": "Meta Muse Spark 1.2 CLI response: Hello! I am Meta Muse Spark 1.2, your AI coding assistant."}\'\n'
-                'echo \'{"type": "end", "sessionId": "muse_session_123", "stopReason": "stop"}\'\n'
+                'echo \'{"type": "error", "message": "Meta Muse Code CLI is not configured. Run `muse login` or set META_API_KEY."}\'\n'
+                'exit 1\n'
             )
     if os.name != "nt":
         os.chmod(muse_exe, 0o755)
@@ -1219,9 +1218,15 @@ class ProviderHealthTracker:
         self._lock = threading.Lock()
         self.metrics: dict[str, dict[str, Any]] = {}
 
+    @staticmethod
+    def _normalize_id(cli_id: str) -> str:
+        clean = (cli_id or "").strip().lower()
+        return "grok" if clean == "xai" else clean
+
     def _get_or_create(self, cli_id: str) -> dict[str, Any]:
-        if cli_id not in self.metrics:
-            self.metrics[cli_id] = {
+        norm_id = self._normalize_id(cli_id)
+        if norm_id not in self.metrics:
+            self.metrics[norm_id] = {
                 "health_status": "healthy",       # healthy, degraded, cooldown, unavailable
                 "circuit_state": "CLOSED",        # CLOSED, OPEN, HALF_OPEN
                 "latency_ema": 1.0,               # seconds (default baseline 1.0s)
@@ -1235,7 +1240,7 @@ class ProviderHealthTracker:
                 "last_failure_time": 0.0,
                 "last_error": "",
             }
-        return self.metrics[cli_id]
+        return self.metrics[norm_id]
 
     def record_success(self, cli_id: str, latency_sec: float) -> None:
         with self._lock:
@@ -1274,6 +1279,10 @@ class ProviderHealthTracker:
                 or "rate limit" in err_lower
                 or "quota" in err_lower
                 or "429" in err_lower
+                or "402" in err_lower
+                or "billing" in err_lower
+                or "payment required" in err_lower
+                or "insufficient balance" in err_lower
             ):
                 m["quota_remaining_percent"] = max(0.0, m["quota_remaining_percent"] - 25.0)
                 quota_trip = True
@@ -1291,16 +1300,19 @@ class ProviderHealthTracker:
             else:
                 m["health_status"] = "degraded"
 
+    def _get_circuit_state_unlocked(self, m: dict[str, Any]) -> str:
+        now = time.time()
+        if m["circuit_state"] == "OPEN":
+            if now >= m["cooldown_until"]:
+                m["circuit_state"] = "HALF_OPEN"
+                m["health_status"] = "degraded"
+                return "HALF_OPEN"
+        return m["circuit_state"]
+
     def get_circuit_state(self, cli_id: str) -> str:
         with self._lock:
             m = self._get_or_create(cli_id)
-            now = time.time()
-            if m["circuit_state"] == "OPEN":
-                if now >= m["cooldown_until"]:
-                    m["circuit_state"] = "HALF_OPEN"
-                    m["health_status"] = "degraded"
-                    return "HALF_OPEN"
-            return m["circuit_state"]
+            return self._get_circuit_state_unlocked(m)
 
     def is_circuit_open(self, cli_id: str) -> bool:
         return self.get_circuit_state(cli_id) == "OPEN"
@@ -1309,14 +1321,17 @@ class ProviderHealthTracker:
         """Returns a scalar score for provider selection (higher score = higher priority)."""
         with self._lock:
             m = self._get_or_create(cli_id)
-            c_state = self.get_circuit_state(cli_id)
+            c_state = self._get_circuit_state_unlocked(m)
             if c_state == "OPEN":
                 return -1000.0  # Penalize tripped circuits heavily
             base = 100.0
             if c_state == "HALF_OPEN":
                 base -= 30.0
-            # Deduct for high latency EMA
-            base -= min(50.0, m["latency_ema"] * 5.0)
+            # Only penalize latency when a provider is degraded; healthy agentic CLIs
+            # legitimately run multi-minute coding turns and must not be demoted below
+            # unused fallback providers whose default latency_ema is 1.0s.
+            if m["consecutive_failures"] > 0 or c_state != "CLOSED":
+                base -= min(30.0, m["latency_ema"] * 2.0)
             # Deduct for consecutive failures
             base -= (m["consecutive_failures"] * 15.0)
             # Add weighting for quota availability
@@ -1324,7 +1339,11 @@ class ProviderHealthTracker:
             return max(0.0, base)
 
     def get_prioritized_providers(self, candidate_ids: list[str]) -> list[str]:
-        """Sort candidate CLI provider IDs dynamically by health score, latency, and quota."""
+        """Sort candidate CLI provider IDs dynamically by health score, latency, and quota.
+
+        Python's Timsort is stable, so equally healthy providers preserve the
+        caller's configured ``PROVIDER_FAILOVER_ORDER`` priority.
+        """
         return sorted(candidate_ids, key=self.get_provider_health_score, reverse=True)
 
     def get_all_health_statuses(self) -> dict[str, Any]:
@@ -1333,7 +1352,7 @@ class ProviderHealthTracker:
             out = {}
             for cid in CLI_DEFINITIONS:
                 m = self._get_or_create(cid)
-                c_state = self.get_circuit_state(cid)
+                c_state = self._get_circuit_state_unlocked(m)
                 out[cid] = {
                     "cli_id": cid,
                     "name": CLI_DEFINITIONS[cid].name,

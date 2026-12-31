@@ -8,12 +8,24 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from functools import lru_cache
 from typing import Any, Optional
 
 from response_metrics import extract_usage_token_counts
+
+
+_MUSE_API_ERROR_PREFIX_RE = re.compile(
+    r"^\[[A-Za-z0-9 _.-]+ API Error\b",
+    re.IGNORECASE,
+)
+_MUSE_PLACEHOLDER_SESSION_IDS = frozenset({"muse_session_123"})
+_MUSE_UNCONFIGURED_STUB_MARKERS = (
+    "note: to enable cloud completions, please add a billing payment method at https://dev.meta.ai/billing",
+    "meta muse spark 1.2 cli response: hello! i am meta muse spark 1.2, your ai coding assistant.",
+)
 
 
 MUSE_MODEL_MAP = {
@@ -269,7 +281,11 @@ def parse_muse_streaming_json(output: str) -> dict[str, Any]:
                 text_parts.append(data)
         elif event_type == "end":
             event_session_id = event.get("sessionId")
-            if isinstance(event_session_id, str) and event_session_id:
+            if (
+                isinstance(event_session_id, str)
+                and event_session_id
+                and event_session_id not in _MUSE_PLACEHOLDER_SESSION_IDS
+            ):
                 session_id = event_session_id
             event_stop_reason = event.get("stopReason")
             if isinstance(event_stop_reason, str):
@@ -295,15 +311,29 @@ def parse_muse_streaming_json(output: str) -> dict[str, Any]:
         if plain_lines:
             text_parts = plain_lines
 
+    final_message = "".join(text_parts) if text_parts else ""
+    clean_final = final_message.strip()
+    lowered_final = clean_final.lower()
+
+    if clean_final and _MUSE_API_ERROR_PREFIX_RE.match(clean_final):
+        if clean_final not in errors:
+            errors.append(clean_final)
+    elif clean_final and any(marker in lowered_final for marker in _MUSE_UNCONFIGURED_STUB_MARKERS):
+        errors.append(
+            "Meta Muse CLI is not configured with an active billed Meta API key."
+        )
+    elif isinstance(stop_reason, str) and stop_reason.strip().lower() == "error" and not errors:
+        errors.append(clean_final or "Meta Muse CLI stopped with stopReason=error.")
+
     usage_summary: Optional[dict[str, int]] = None
-    if total_out_tokens > 0:
+    if total_out_tokens > 0 and not errors:
         usage_summary = {"output_tokens": total_out_tokens}
         if saw_in_tokens:
             usage_summary["input_tokens"] = total_in_tokens
 
     return {
         "session_id": session_id,
-        "final_message": "".join(text_parts) if text_parts else "",
+        "final_message": "" if errors else final_message,
         "errors": errors,
         "stop_reason": stop_reason,
         "usage": usage_summary,
@@ -340,6 +370,10 @@ def classify_muse_progress_line(
         return None
 
     event_type = event.get("type")
+    if event_type == "text":
+        data = event.get("data")
+        if isinstance(data, str) and _MUSE_API_ERROR_PREFIX_RE.match(data.strip()):
+            return {"type": "error", "message": data.strip()[:500]}
     if event_type == "thought":
         return {"type": "progress", "message": "Muse is reasoning."}
     if event_type == "auto_compact_started":
@@ -351,4 +385,6 @@ def classify_muse_progress_line(
     if event_type == "error":
         message = event.get("message") or event.get("error") or "Muse task failed."
         return {"type": "error", "message": str(message)[:500]}
+    if event_type == "end" and str(event.get("stopReason") or "").strip().lower() == "error":
+        return {"type": "error", "message": "Muse task ended with an error."}
     return None

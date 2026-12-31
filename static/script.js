@@ -116,6 +116,9 @@ document.addEventListener("DOMContentLoaded", () => {
   let taskPollerTimer = null;
   let taskPollInFlight = false;
 
+  const codexEffortValues = Array.from(
+    codexEffortDropdown.querySelectorAll(".dropdown-item"), item => item.dataset.value
+  );
   let CODEX_MODELS = {
     "6 Astra": { ultra: true, fast: true },
     "GPT-6 Astra": { ultra: true, fast: true },
@@ -246,7 +249,7 @@ document.addEventListener("DOMContentLoaded", () => {
       nextCatalog[model.id] = model;
       if (model.provider === "codex") {
         nextCodexModels[model.id] = {
-          ultra: efforts.includes("Ultra"),
+          efforts: codexEffortValues.filter(value => efforts.includes(value)),
           fast: speeds.includes("Fast")
         };
       } else if (model.provider === "claude") {
@@ -379,6 +382,24 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function codexEffortsFor(capability) {
+    if (!capability) return [];
+    if (capability.efforts) return capability.efforts;
+    // Only the built-in offline models use the legacy Ultra flag.
+    const basic = ["Light", "Medium", "High", "Extra High"];
+    return capability.ultra ? [...basic, "Ultra"] : basic;
+  }
+
+  function validCodexEffort(value, efforts) {
+    if (efforts.includes(value)) return value;
+    return efforts.includes("Medium") ? "Medium" : efforts[0];
+  }
+
+  function updateSettingsCodexEfforts(efforts, value) {
+    settingsCodexEffort.replaceChildren(...efforts.map(level => new Option(level, level)));
+    if (efforts.length) settingsCodexEffort.value = validCodexEffort(value, efforts);
+  }
+
   function updateCodexControls() {
     const capability = CODEX_MODELS[currentModel];
     const claudeCapability = CLAUDE_MODELS[currentModel];
@@ -392,8 +413,9 @@ document.addEventListener("DOMContentLoaded", () => {
       || selectedItem?.dataset.provider
       || (capability ? "codex" : (claudeCapability ? "claude" : (xaiCapability ? "xai" : (museCapability ? "muse" : "agy"))));
 
-    if (capability && !capability.ultra && currentCodexEffort === "Ultra") {
-      currentCodexEffort = "Medium";
+    const codexEfforts = codexEffortsFor(capability);
+    if (codexEfforts.length) {
+      currentCodexEffort = validCodexEffort(currentCodexEffort, codexEfforts);
     }
     if (capability && !capability.fast && currentCodexSpeed === "Fast") {
       currentCodexSpeed = "Standard";
@@ -452,14 +474,14 @@ document.addEventListener("DOMContentLoaded", () => {
         ? "Muse Reasoning"
         : (xaiCapability ? "Grok Reasoning" : "Claude Thinking");
     }
-    codexEffortBtn?.classList.toggle("hidden", Boolean(reasoningCapability && !reasoningCapability.effort));
+    codexEffortBtn?.classList.toggle("hidden", capability
+      ? !codexEfforts.length : Boolean(reasoningCapability && !reasoningCapability.effort));
     modelDropdown?.querySelectorAll(".dropdown-item").forEach(item => {
       item.classList.toggle("active", item.dataset.value === currentModel);
     });
 
     codexEffortDropdown?.querySelectorAll(".dropdown-item").forEach(item => {
-      const isUnsupported = item.dataset.ultraOnly === "true" && !capability?.ultra;
-      item.classList.toggle("hidden", isUnsupported);
+      item.classList.toggle("hidden", !codexEfforts.includes(item.dataset.value));
       item.classList.toggle("active", item.dataset.value === currentCodexEffort);
     });
     codexSpeedDropdown?.querySelectorAll(".dropdown-item").forEach(item => {
@@ -475,16 +497,15 @@ document.addEventListener("DOMContentLoaded", () => {
       item.classList.toggle("active", item.dataset.value === currentClaudeEffort);
     });
 
-    document.getElementById("settingsCodexEffortGroup")?.classList.toggle("hidden", !capability);
+    document.getElementById("settingsCodexEffortGroup")?.classList.toggle("hidden", !codexEfforts.length);
     document.getElementById("settingsCodexSpeedGroup")?.classList.toggle("hidden", !capability);
     document.getElementById("settingsClaudeEffortGroup")?.classList.toggle(
       "hidden",
       !reasoningCapability?.effort
     );
     document.getElementById("settingsClaudeThinkingGroup")?.classList.toggle("hidden", !reasoningCapability);
-    const ultraOption = document.querySelector('#settingsCodexEffort option[value="Ultra"]');
+    updateSettingsCodexEfforts(codexEfforts, currentCodexEffort);
     const fastOption = document.querySelector('#settingsCodexSpeed option[value="Fast"]');
-    if (ultraOption) ultraOption.disabled = !capability?.ultra;
     if (fastOption) fastOption.disabled = !capability?.fast;
   }
 
@@ -565,7 +586,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (headerProject) headerProject.textContent = currentWorkspace;
     }
 
-    if (["Light", "Medium", "High", "Extra High", "Ultra"].includes(savedCodexEffort)) {
+    if (codexEffortValues.includes(savedCodexEffort)) {
       currentCodexEffort = savedCodexEffort;
     }
     if (["Standard", "Fast"].includes(savedCodexSpeed)) {
@@ -996,10 +1017,10 @@ document.addEventListener("DOMContentLoaded", () => {
         loadingConvoId = null;
         if (data.model) {
           if (data.effort) {
-            if (["Light", "Medium", "High", "Extra High", "Ultra"].includes(data.effort)) {
+            if (isCodexModel(data.model) && codexEffortValues.includes(data.effort)) {
               currentCodexEffort = data.effort;
             }
-            if (["Low", "Medium", "High", "Extra", "Max"].includes(data.effort)) {
+            if (!isCodexModel(data.model) && ["Low", "Medium", "High", "Extra", "Max"].includes(data.effort)) {
               currentClaudeEffort = data.effort;
             }
           }
@@ -3499,7 +3520,6 @@ document.addEventListener("DOMContentLoaded", () => {
   settingsBtn.addEventListener("click", () => {
     // Populate with current configurations
     settingsDefaultModel.value = currentModel;
-    settingsCodexEffort.value = currentCodexEffort;
     settingsCodexSpeed.value = currentCodexSpeed;
     settingsClaudeEffort.value = currentClaudeEffort;
     settingsClaudeThinking.value = activeThinkingForModel(currentModel) ? "On" : "Off";
@@ -3538,17 +3558,14 @@ document.addEventListener("DOMContentLoaded", () => {
           ? "Muse Reasoning"
           : (xaiCapability ? "Grok Reasoning" : "Claude Thinking"));
     }
-    document.getElementById("settingsCodexEffortGroup")?.classList.toggle("hidden", !capability);
+    const codexEfforts = codexEffortsFor(capability);
+    document.getElementById("settingsCodexEffortGroup")?.classList.toggle("hidden", !codexEfforts.length);
     document.getElementById("settingsCodexSpeedGroup")?.classList.toggle("hidden", !capability);
     document.getElementById("settingsClaudeEffortGroup")?.classList.toggle("hidden", !reasoningCapability?.effort);
     document.getElementById("settingsClaudeThinkingGroup")?.classList.toggle("hidden", !reasoningCapability);
-    const ultraOption = settingsCodexEffort.querySelector('option[value="Ultra"]');
+    updateSettingsCodexEfforts(codexEfforts, settingsCodexEffort.value || currentCodexEffort);
     const fastOption = settingsCodexSpeed.querySelector('option[value="Fast"]');
-    ultraOption.disabled = !capability?.ultra;
     fastOption.disabled = !capability?.fast;
-    if (!capability?.ultra && settingsCodexEffort.value === "Ultra") {
-      settingsCodexEffort.value = "Medium";
-    }
     if (!capability?.fast && settingsCodexSpeed.value === "Fast") {
       settingsCodexSpeed.value = "Standard";
     }
@@ -3604,7 +3621,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Save settings
   settingsSaveBtn.addEventListener("click", () => {
-    currentCodexEffort = settingsCodexEffort.value;
+    if (isCodexModel(settingsDefaultModel.value) && settingsCodexEffort.value) {
+      currentCodexEffort = settingsCodexEffort.value;
+    }
     currentCodexSpeed = settingsCodexSpeed.value;
     currentClaudeEffort = settingsClaudeEffort.value;
     if (isLocalProviderModel(settingsDefaultModel.value)) {

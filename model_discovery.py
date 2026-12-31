@@ -1120,19 +1120,12 @@ KNOWN_ZAI_MODELS: list[dict[str, Any]] = [
     },
 ]
 
-EFFORT_MAP = {
-    "low": "Light",
-    "medium": "Medium",
-    "high": "High",
-    "xhigh": "Extra High",
-    "ultra": "Ultra",
-    "max": "Ultra",
-}
-
-
 # ---------------------------------------------------------------------------
 # Codex Parser & Discovery
 # ---------------------------------------------------------------------------
+
+_CODEX_BASE_EFFORTS = ["Light", "Medium", "High", "Extra High"]
+
 
 def normalize_codex_label(slug: str, display_name: Optional[str] = None) -> str:
     """Format a clean, concise model ID/label from a Codex slug or display name."""
@@ -1158,6 +1151,8 @@ def normalize_codex_label(slug: str, display_name: Optional[str] = None) -> str:
 
 def parse_codex_cache_entry(entry: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Convert an entry from ~/.codex/models_cache.json into a KookAI model catalog item."""
+    from codex_backend import CODEX_EFFORT_LABELS
+
     if not isinstance(entry, dict):
         return None
 
@@ -1178,12 +1173,12 @@ def parse_codex_cache_entry(entry: dict[str, Any]) -> Optional[dict[str, Any]]:
     for r in entry.get("supported_reasoning_levels", []):
         if isinstance(r, dict):
             eff = str(r.get("effort", "")).lower()
-            mapped = EFFORT_MAP.get(eff)
+            mapped = CODEX_EFFORT_LABELS.get(eff)
             if mapped and mapped not in effort_levels:
                 effort_levels.append(mapped)
 
     if not effort_levels:
-        effort_levels = ["Light", "Medium", "High", "Extra High"]
+        effort_levels = _CODEX_BASE_EFFORTS.copy()
 
     speed_tiers = ["Standard"]
     additional_tiers = [str(t).lower() for t in entry.get("additional_speed_tiers", [])]
@@ -1617,6 +1612,32 @@ def configure_all_backends(models: list[dict[str, Any]]) -> None:
         LOGGER.debug("Error configuring zai catalog: %s", exc)
 
 
+def _refresh_astra_efforts(models: list[dict], candidates: list[dict]) -> bool:
+    """Repair the stock 6.3 Astra list without replacing user-managed catalog entries."""
+    def is_astra(model: dict) -> bool:
+        return model["provider"] == "codex" and model["cli_model"] == "gpt-6.3-astra"
+
+    astra = next((m for m in models if is_astra(m)), None)
+    if not astra or not astra["enabled"]:
+        return False
+
+    # Live model/list follows cache discovery. Neither an empty response nor
+    # the cache parser's default list is evidence for downgrading a saved list.
+    levels = next((
+        m["capabilities"]["effort"] for m in reversed(candidates)
+        if is_astra(m) and m["capabilities"]["effort"] not in ([], _CODEX_BASE_EFFORTS)
+    ), None)
+    current = astra["capabilities"]["effort"]
+    if not levels or levels == current:
+        return False
+    # Old discovery collapsed Max into Ultra and dropped Persistent.
+    legacy = [e for e in current if e not in {"Max", "Persistent"}]
+    if legacy not in (_CODEX_BASE_EFFORTS, _CODEX_BASE_EFFORTS + ["Ultra"]):
+        return False
+    astra["capabilities"]["effort"] = levels.copy()
+    return True
+
+
 def sync_model_catalog(
     catalog_path: str,
     *,
@@ -1687,7 +1708,8 @@ def sync_model_catalog(
                 existing_models.append(candidate)
             new_models_added.append(candidate)
 
-        if not new_models_added:
+        astra_updated = _refresh_astra_efforts(existing_models, all_candidates)
+        if not new_models_added and not astra_updated:
             return catalog, False
 
         # Generate a new catalog_version to notify clients
@@ -1701,8 +1723,9 @@ def sync_model_catalog(
         # Save to primary catalog path
         save_model_catalog(catalog_path, catalog)
         LOGGER.info(
-            "Auto-synced %d new models into catalog %s across providers: %s",
+            "Auto-synced %d new models (Astra 6.3 efforts updated: %s) into catalog %s: %s",
             len(new_models_added),
+            astra_updated,
             catalog_path,
             [m["id"] for m in new_models_added],
         )

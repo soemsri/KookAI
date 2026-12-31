@@ -10,3 +10,4 @@ import os
 
 os.environ["KOOKAI_DGX1214_ENABLED"] = "0"
 os.environ["KOOKAI_VELTRAQWEN4_ENABLED"] = "0"
+os.environ["KOOKAI_OCC4B_ENABLED"] = "0"

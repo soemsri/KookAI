@@ -789,7 +789,9 @@
     <div class="dropdown-item active" data-value="Medium"><span>Medium</span><small>Balanced</small></div>
     <div class="dropdown-item" data-value="High"><span>High</span><small>Multi-step work</small></div>
     <div class="dropdown-item" data-value="Extra High"><span>Extra High</span><small>Deep reasoning</small></div>
-    <div class="dropdown-item" data-value="Ultra" data-ultra-only="true"><span>Ultra</span><small>Parallel subagents</small></div>
+    <div class="dropdown-item" data-value="Max"><span>Max</span><small>Maximum reasoning</small></div>
+    <div class="dropdown-item" data-value="Ultra"><span>Ultra</span><small>Parallel subagents</small></div>
+    <div class="dropdown-item" data-value="Persistent"><span>Persistent</span><small>Long-running tasks</small></div>
   </div>
 
   <div class="dropdown-menu hidden" id="codexSpeedDropdown">
@@ -900,13 +902,7 @@
           </div>
           <div class="settings-group hidden" id="settingsCodexEffortGroup">
             <label>Codex Effort</label>
-            <select id="settingsCodexEffort">
-              <option value="Light">Light</option>
-              <option value="Medium">Medium</option>
-              <option value="High">High</option>
-              <option value="Extra High">Extra High</option>
-              <option value="Ultra">Ultra</option>
-            </select>
+            <select id="settingsCodexEffort"></select>
           </div>
           <div class="settings-group hidden" id="settingsCodexSpeedGroup">
             <label>Codex Speed</label>

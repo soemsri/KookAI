@@ -31,8 +31,12 @@ membership is **not** proof of account entitlement or successful generation.
 Kimi requires CLI-configured aliases: the server does not invent aliases or modify
 native CLI configuration. Python 3.10 without `tomllib` retains Kimi seeds only.
 
-Discovery adds models without changing existing entries, disabled flags, the
-selected/default model, or provider failover order. The catalog limit is now 1000
+Discovery normally only adds models. For enabled `gpt-6.3-astra` entries with
+the stock effort list, sync also refreshes **only** the effort levels from
+Codex `model/list` or the local cache. `Max`, `Ultra`, and `Persistent` are distinct.
+The labels, speed tiers, disabled flags, selected/default model, and provider
+failover order are preserved. Older mobile builds need an updated picker to
+show the new levels. The catalog limit is now 1000
 entries, retaining a bounded validation limit while allowing multi-provider growth.
 The response body remains schema version 1. `Cache-Control: no-store` prevents
 HTTP cache reuse; `X-KookAI-Model-Sync` reports `complete`, `cached`, `pending`, or
@@ -47,6 +51,7 @@ and preservation of default/disabled models. Discovery tests mock remote sources
 also rehearse live discovery against a temporary copy of the catalog before deploy.
 
 Before rollback, restore both the previous source and the previous **runtime model
-catalog**. Old server code rejects catalogs larger than 100 entries. Restart using
+catalog**. Older builds may reject the new `Persistent` effort or catalogs
+larger than 100 entries. Restart using
 the established `run_server.bat` launcher; a 200 alone does not prove the new build
 is running—check its process creation time and `X-KookAI-Model-Sync` header.

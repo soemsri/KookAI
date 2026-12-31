@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -115,6 +116,104 @@ class MuseBackendTests(unittest.TestCase):
         self.assertEqual(record["session_id"], "session-1")
         self.assertEqual(record["effort"], "Medium")
         self.assertEqual(len(record["messages"]), 2)
+
+    def test_parse_streaming_json_flags_meta_api_402_error_and_drops_placeholder_session(self):
+        err_text = (
+            "[Meta API Error 402]: Billing verification failed. Billing Issue. "
+            "To use this API key, your team needs to resolve a billing issue first."
+        )
+        output = "\n".join(
+            [
+                json.dumps({"type": "text", "data": err_text}),
+                json.dumps(
+                    {
+                        "type": "end",
+                        "sessionId": "muse_session_123",
+                        "stopReason": "error",
+                    }
+                ),
+            ]
+        )
+
+        parsed = muse_backend.parse_muse_streaming_json(output)
+
+        self.assertIsNone(parsed["session_id"])
+        self.assertEqual(parsed["final_message"], "")
+        self.assertEqual(parsed["stop_reason"], "error")
+        self.assertTrue(any("[Meta API Error 402]" in item for item in parsed["errors"]))
+
+        classified = muse_backend.classify_muse_progress_line(
+            "stdout",
+            json.dumps({"type": "text", "data": err_text}),
+        )
+        self.assertEqual(classified, {"type": "error", "message": err_text})
+
+    def test_parse_streaming_json_flags_unconfigured_billing_stub(self):
+        stub_reply = (
+            'Hello! I am Meta Muse Spark 1.2.\n\nI received your request: "hi"\n\n'
+            "Status: No key | Model: muse-spark-1.2\n"
+            "Note: To enable cloud completions, please add a billing payment method at https://dev.meta.ai/billing"
+        )
+        output = "\n".join(
+            [
+                json.dumps({"type": "text", "data": stub_reply}),
+                json.dumps(
+                    {
+                        "type": "end",
+                        "sessionId": "muse_session_123",
+                        "stopReason": "stop",
+                    }
+                ),
+            ]
+        )
+        parsed = muse_backend.parse_muse_streaming_json(output)
+        self.assertIsNone(parsed["session_id"])
+        self.assertEqual(parsed["final_message"], "")
+        self.assertTrue(parsed["errors"])
+
+    def test_run_muse_cli_preserves_original_cid_and_returns_cli_error_on_402(self):
+        err_text = "[Meta API Error 402]: Billing verification failed."
+        stdout = "\n".join(
+            [
+                json.dumps({"type": "text", "data": err_text}),
+                json.dumps(
+                    {
+                        "type": "end",
+                        "sessionId": "muse_session_123",
+                        "stopReason": "error",
+                    }
+                ),
+            ]
+        )
+        original_cid = "6628f9e7-eebd-4551-bb53-ffc98345b199"
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            mock.patch.object(main, "resolve_muse_executable", return_value="/bin/muse"),
+            mock.patch.object(main, "resolve_project_directory", return_value=temp_dir),
+            mock.patch.object(
+                main,
+                "run_agent_command",
+                return_value=subprocess.CompletedProcess(
+                    args=["muse"],
+                    returncode=0,
+                    stdout=stdout,
+                    stderr="",
+                ),
+            ),
+            mock.patch.dict(main.convo_id_mapping, {}, clear=True),
+        ):
+            reply, resolved_cid = main.run_muse_cli(
+                message="ฉากสนามหลวงเอาธงชาติไทยกับธงสีฟ้าออก",
+                model_ui_name="Muse Spark 1.2",
+                conversation_id=original_cid,
+                target="Real",
+                workspace="TornRacing",
+            )
+            self.assertEqual(resolved_cid, original_cid)
+            self.assertNotIn(f"muse:TornRacing:{original_cid}", main.convo_id_mapping)
+            self.assertTrue(main.is_execution_failure(reply))
+            self.assertIn("Muse CLI Error", reply)
+            self.assertIn("[Meta API Error 402]", reply)
 
 
 if __name__ == "__main__":

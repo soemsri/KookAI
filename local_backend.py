@@ -589,13 +589,20 @@ def complete_local(model, messages, *, thinking=False, progress_callback=None, c
     affinity_kw = {"extra_headers": {"X-Session-Id": clean_sid}} if clean_sid else {}
     attempt_messages = list(messages) if isinstance(messages, list) else messages
     include_stream_options = True
+    effective_max_tokens = (
+        max(max_tokens, 16384)
+        if (thinking and model.get("local_endpoint") == "occ4b")
+        else max_tokens
+    )
     while True:
         payload = {"model": model["cli_model"].removeprefix("local/"),
-                   "messages": attempt_messages, "stream": True, "max_tokens": max_tokens}
+                   "messages": attempt_messages, "stream": True, "max_tokens": effective_max_tokens}
         if include_stream_options:
             payload["stream_options"] = {"include_usage": True}
         if model["capabilities"]["thinking"]:
             payload["enable_thinking"] = thinking
+            if model.get("local_endpoint") == "occ4b":
+                payload["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
         req_start_ts = time.monotonic()
         first_token_ts: Optional[float] = None
         last_token_ts: Optional[float] = None

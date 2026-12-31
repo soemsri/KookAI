@@ -40,7 +40,7 @@ LOCAL_ENV_RELOAD_KEYS = (
 )
 # Every DGX 1214 setting participates in .env hot reload, including any future
 # KOOKAI_DGX1214_* key (connection, DSH overrides, tunnel tuning).
-LOCAL_ENV_RELOAD_PREFIXES = ("KOOKAI_DGX1214_", "KOOKAI_VELTRAQWEN4_")
+LOCAL_ENV_RELOAD_PREFIXES = ("KOOKAI_DGX1214_", "KOOKAI_VELTRAQWEN4_", "KOOKAI_OCC4B_")
 
 
 def _is_local_env_reload_key(key: str) -> bool:
@@ -283,9 +283,12 @@ from cli_manager import (
     auto_install_missing,
     get_active_session_locks,
     get_cli_statuses,
+    get_prioritized_providers,
     get_session_lock_info,
     install_cli,
     launch_cli_login,
+    record_provider_failure,
+    record_provider_success,
     release_session_lock,
     release_session_lock_by_task,
     reset_session_locks,
@@ -357,6 +360,14 @@ from veltraqwen4_backend import (
     discover_models as discover_veltraqwen4_models,
     dsh_env as veltraqwen4_dsh_env,
     use_harness as veltraqwen4_use_harness,
+)
+from occ4b_backend import (
+    LOCAL_ENDPOINT_ID as OCC4B_LOCAL_ENDPOINT_ID,
+    api_key as occ4b_api_key,
+    base_url as occ4b_base_url,
+    discover_models as discover_occ4b_models,
+    dsh_env as occ4b_dsh_env,
+    use_harness as occ4b_use_harness,
 )
 from profile_manager import (
     create_profile,
@@ -490,6 +501,7 @@ def load_runtime_model_catalog() -> dict:
         local_models = list(discover_local_models() or ())
         local_models.extend(discover_dgx1214_models() or ())
         local_models.extend(discover_veltraqwen4_models() or ())
+        local_models.extend(discover_occ4b_models() or ())
     catalog["models"] = [m for m in catalog["models"] if m["provider"] != "local"] + local_models
     configure_codex_catalog(catalog["models"])
     configure_claude_catalog(catalog["models"])
@@ -520,9 +532,20 @@ AGY_CLI_TIMEOUT = int(os.environ.get("AGY_CLI_TIMEOUT", "1800"))
 # active jobs running without an arbitrary wall-clock cutoff.
 AGY_CLI_MAX_RUNTIME = int(os.environ.get("AGY_CLI_MAX_RUNTIME", "0"))
 AGY_CLI_MAX_CAPTURE_CHARS = int(os.environ.get("AGY_CLI_MAX_CAPTURE_CHARS", "200000"))
-# agy print mode otherwise has its own five-minute wall-clock timeout. Agent
-# turns that supervise background jobs commonly need longer even while healthy.
-AGY_PRINT_TIMEOUT = os.environ.get("AGY_PRINT_TIMEOUT", "30m")
+# agy `--print-timeout` is an optional hard wall-clock cutoff; `0` waits until
+# the turn completes (per `agy --help`), while AGY_CLI_TIMEOUT + disk activity
+# probing still terminates genuinely hung processes.
+AGY_PRINT_TIMEOUT = os.environ.get("AGY_PRINT_TIMEOUT", "0")
+# Only retry `--continue` / fresh-session lock recovery when agy failed during
+# initial startup/resume, never after a multi-minute active turn.
+AGY_RECOVERY_MAX_ELAPSED_SECONDS = float(
+    os.environ.get("KOOKAI_AGY_RECOVERY_MAX_ELAPSED", "90")
+)
+# Skip blind cross-provider prompt replay when the primary CLI already executed
+# actively for minutes, avoiding duplicate workspace mutations and masking real errors.
+FAILOVER_MAX_PRIMARY_ELAPSED_SECONDS = float(
+    os.environ.get("KOOKAI_FAILOVER_MAX_ELAPSED_SECONDS", "120")
+)
 AGY_RELOAD = os.environ.get("AGY_RELOAD", "0").lower() in ("1", "true", "yes", "on")
 CLI_STATUS_TIMEOUT_SECONDS = float(
     os.environ.get("KOOKAI_CLI_STATUS_TIMEOUT", "15")
@@ -1171,6 +1194,10 @@ async def connect_local_llm(request: Request):
             discover_veltraqwen4_models, force=True
         )
         models.extend(veltraqwen4_models or ())
+        occ4b_models = await asyncio.to_thread(
+            discover_occ4b_models, force=True
+        )
+        models.extend(occ4b_models or ())
         catalog = await asyncio.to_thread(load_runtime_model_catalog)
     except (ValueError, ModelCatalogError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3629,6 +3656,7 @@ def run_agent_command(
     cancel_event=None,
     task_id=None,
     profile_id=None,
+    activity_probe=None,
 ):
     tid = task_id or current_task_id_var.get()
     if cancel_event is None and tid:
@@ -3771,6 +3799,18 @@ def run_agent_command(
 
             timeout_reason = None
             timeout_limit = None
+            if timeout > 0 and now - last_activity["time"] > timeout and activity_probe is not None:
+                try:
+                    probed = activity_probe()
+                    if isinstance(probed, (int, float)) and not isinstance(probed, bool):
+                        age = max(0.0, time.time() - float(probed))
+                        candidate_mono = now - age
+                        if candidate_mono > last_activity["time"]:
+                            last_activity["time"] = candidate_mono
+                    elif probed:
+                        last_activity["time"] = now
+                except Exception as probe_exc:
+                    logging.debug(f"CLI activity probe failed: {probe_exc}")
             if timeout > 0 and now - last_activity["time"] > timeout:
                 timeout_reason = "idle"
                 timeout_limit = timeout
@@ -3823,6 +3863,102 @@ def run_agent_command(
     )
 
 
+def _make_agy_disk_activity_probe(cmd, launch_wall_time: float):
+    """Detect active `agy --print` tool execution via transcript/DB/task-log mtimes.
+
+    In `--output-format text`, `agy --print` can run long stretches of synchronous
+    tool calls without emitting stdout/stderr while continuously writing to its
+    conversation DB, `transcript.jsonl`, and background `tasks/*.log`.
+    """
+    explicit_cid: Optional[str] = None
+    tokens = list(cmd or ())
+    for idx, token in enumerate(tokens):
+        if token in ("--conversation", "--resume", "-r") and idx + 1 < len(tokens):
+            val = str(tokens[idx + 1] or "").strip()
+            if val:
+                explicit_cid = val
+            break
+
+    state = {"last_mtime": float(launch_wall_time)}
+    floor_wall = float(launch_wall_time) - 2.0
+
+    def _max_cid_mtime(base_dir: str, cid: str) -> float:
+        best = 0.0
+        for rel in (
+            os.path.join("conversations", f"{cid}.db"),
+            os.path.join("conversations", f"{cid}.db-wal"),
+            os.path.join("brain", cid, ".system_generated", "logs", "transcript.jsonl"),
+            os.path.join("brain", cid, ".system_generated", "logs", "transcript_full.jsonl"),
+        ):
+            p = os.path.join(base_dir, rel)
+            try:
+                mt = os.path.getmtime(p)
+                if mt > best:
+                    best = mt
+            except OSError:
+                pass
+        tasks_dir = os.path.join(base_dir, "brain", cid, ".system_generated", "tasks")
+        try:
+            with os.scandir(tasks_dir) as entries:
+                for entry in entries:
+                    try:
+                        mt = entry.stat().st_mtime
+                        if mt > best:
+                            best = mt
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return best
+
+    def probe():
+        best_mtime = state["last_mtime"]
+        for base_dir in ALL_ANTIGRAVITY_CLI_DIRS:
+            if not base_dir:
+                continue
+            if explicit_cid:
+                mt = _max_cid_mtime(base_dir, explicit_cid)
+                if mt > best_mtime:
+                    best_mtime = mt
+            conv_dir = os.path.join(base_dir, "conversations")
+            try:
+                with os.scandir(conv_dir) as entries:
+                    for entry in entries:
+                        if not entry.name.endswith((".db", ".db-wal")):
+                            continue
+                        try:
+                            mt = entry.stat().st_mtime
+                        except OSError:
+                            continue
+                        if mt > best_mtime:
+                            best_mtime = mt
+            except OSError:
+                pass
+            brain_dir = os.path.join(base_dir, "brain")
+            try:
+                with os.scandir(brain_dir) as entries:
+                    for entry in entries:
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        if not entry.is_dir():
+                            continue
+                        if st.st_mtime < floor_wall and st.st_ctime < floor_wall:
+                            continue
+                        mt = _max_cid_mtime(base_dir, entry.name)
+                        if mt > best_mtime:
+                            best_mtime = mt
+            except OSError:
+                pass
+        if best_mtime > state["last_mtime"] + 1e-6:
+            state["last_mtime"] = best_mtime
+            return best_mtime
+        return False
+
+    return probe
+
+
 def run_agy_command(cmd, cwd_path, timeout=AGY_CLI_TIMEOUT, progress_callback=None, profile_id=None):
     return run_agent_command(
         cmd,
@@ -3831,6 +3967,7 @@ def run_agy_command(cmd, cwd_path, timeout=AGY_CLI_TIMEOUT, progress_callback=No
         progress_callback=progress_callback,
         progress_line_classifier=classify_cli_progress_line,
         profile_id=profile_id,
+        activity_probe=_make_agy_disk_activity_probe(cmd, time.time()),
     )
 
 ATTACHED_IMAGE_EXTENSIONS = {
@@ -4196,7 +4333,15 @@ def run_agy_cli(
         # Check stderr and stdout; agy can report conversation failures with exit code 0.
         if result.returncode != 0 or is_recoverable_conversation_error(result):
             err_msg = command_output(result) or "Unknown error"
-            if is_recoverable_conversation_error(result) and use_continue:
+            can_retry_session_recovery = (
+                is_recoverable_conversation_error(result)
+                and use_continue
+                and (
+                    AGY_RECOVERY_MAX_ELAPSED_SECONDS <= 0
+                    or agy_cmd_elapsed_s < AGY_RECOVERY_MAX_ELAPSED_SECONDS
+                )
+            )
+            if can_retry_session_recovery:
                 logging.info(f"Trajectory/session {actual_cid} locked or error ({err_msg[:100]}). Attempting to kill locking processes...")
                 kill_processes_locking_db(actual_cid)
                 
@@ -4276,7 +4421,11 @@ def run_agy_cli(
             return f"⚠️ **agy CLI Error (Exit Code {result.returncode})**\n\n```\n{err_msg}\n```", resolved_cid
             
     except subprocess.TimeoutExpired as exc:
-        if use_continue:
+        agy_timeout_elapsed_s = max(0.0, time.monotonic() - agy_cmd_t0)
+        if use_continue and (
+            AGY_RECOVERY_MAX_ELAPSED_SECONDS <= 0
+            or agy_timeout_elapsed_s < AGY_RECOVERY_MAX_ELAPSED_SECONDS
+        ):
             logging.warning(f"agy CLI timed out while continuing conversation {actual_cid}. Attempting fallback to fresh conversation...")
             kill_processes_locking_db(actual_cid)
             if progress_callback:
@@ -5025,10 +5174,17 @@ def run_muse_cli(
         )
         wall_s = max(0.0, time.monotonic() - exec_t0)
         parsed = parse_muse_streaming_json(result.stdout or "")
+        combined_errors = list(stream_result["errors"])
+        for err_item in parsed["errors"]:
+            if err_item not in combined_errors:
+                combined_errors.append(err_item)
         return result, {
-            "session_id": stream_result["session_id"] or parsed["session_id"],
-            "final_message": "".join(stream_result["parts"]) or parsed["final_message"],
-            "errors": stream_result["errors"] or parsed["errors"],
+            "session_id": parsed["session_id"] or stream_result["session_id"],
+            "final_message": parsed["final_message"] or (
+                "" if combined_errors else "".join(stream_result["parts"])
+            ),
+            "errors": combined_errors,
+            "stop_reason": parsed.get("stop_reason"),
             "usage": parsed.get("usage"),
             "wall_s": wall_s,
         }
@@ -5072,26 +5228,37 @@ def run_muse_cli(
                 if part
             )
 
-        session_id = parsed["session_id"]
-        resolved_cid = make_muse_conversation_id(session_id) if session_id else actual_cid
-        if resolved_cid != conversation_id:
-            convo_id_mapping[mapping_key] = resolved_cid
-        _bind_local_affinity_key(
-            resolved_cid,
-            _resolve_local_affinity_key(actual_cid, conversation_id),
+        has_valid_muse_reply = (
+            result.returncode == 0
+            and bool((parsed.get("final_message") or "").strip())
+            and not parsed["errors"]
+            and str(parsed.get("stop_reason") or "").strip().lower() != "error"
+            and not is_execution_failure(parsed["final_message"])
         )
 
-        if result.returncode == 0 and parsed["final_message"] and not parsed["errors"]:
+        if has_valid_muse_reply:
+            session_id = parsed["session_id"]
+            resolved_cid = make_muse_conversation_id(session_id) if session_id else actual_cid
+            if resolved_cid != conversation_id:
+                convo_id_mapping[mapping_key] = resolved_cid
+            _bind_local_affinity_key(
+                resolved_cid,
+                _resolve_local_affinity_key(actual_cid, conversation_id),
+            )
             record_turn_metrics(
                 _build_cli_turn_metrics(parsed.get("usage"), parsed.get("wall_s", 0.0))
             )
             return parsed["final_message"].strip(), resolved_cid
 
-        error_message = combined_error or "Meta Muse Code CLI did not return a final response."
+        error_message = (
+            combined_error
+            or (parsed.get("final_message") or "").strip()
+            or "Meta Muse Code CLI did not return a final response."
+        )
         return (
             f"⚠️ **Muse CLI Error (Exit Code {result.returncode})**\n\n"
             f"```\n{error_message}\n```",
-            resolved_cid,
+            actual_cid,
         )
     except subprocess.TimeoutExpired as exc:
         return cli_timeout_message("muse", exc), actual_cid
@@ -5502,6 +5669,7 @@ def _combine_cli_errors(stderr_text: str, parsed_errors: list[str]) -> str:
 
 LOCAL_ENDPOINT_DGX1214 = "dgx1214"
 LOCAL_ENDPOINT_VELTRAQWEN4 = VELTRAQWEN4_LOCAL_ENDPOINT_ID
+LOCAL_ENDPOINT_OCC4B = OCC4B_LOCAL_ENDPOINT_ID
 DGX1214_UNAVAILABLE_MESSAGE = (
     "DGX 1214 local endpoint is unavailable; check the DGX model server and SSH tunnel."
 )
@@ -5509,10 +5677,14 @@ VELTRAQWEN4_UNAVAILABLE_MESSAGE = (
     "Veltra Qwen4 local endpoint is disabled or misconfigured; check "
     "KOOKAI_VELTRAQWEN4_ENABLED and KOOKAI_VELTRAQWEN4_URL and start the Veltra server."
 )
+OCC4B_UNAVAILABLE_MESSAGE = (
+    "OCC-4B local endpoint is disabled or misconfigured; check "
+    "KOOKAI_OCC4B_ENABLED and KOOKAI_OCC4B_URL and start the OCC-4B llama-server."
+)
 
 
 def local_model_endpoint(model: dict) -> str:
-    """Return the local endpoint id for a catalog model ("primary", "dgx1214" or "veltraqwen4")."""
+    """Return the local endpoint id for a catalog model ("primary", "dgx1214", "veltraqwen4" or "occ4b")."""
     return str((model or {}).get("local_endpoint") or "primary").strip().lower()
 
 
@@ -5521,7 +5693,8 @@ def resolve_local_connection(model: dict) -> tuple[str, str]:
 
     Models from the primary inference server use KOOKAI_LOCAL_LLM_*; DGX 1214
     models are reachable only through the SSH tunnel owned by dgx1214_backend;
-    Veltra Qwen4 models use KOOKAI_VELTRAQWEN4_* (loopback OpenAI API).
+    Veltra Qwen4 models use KOOKAI_VELTRAQWEN4_* (loopback OpenAI API);
+    OCC-4B models use KOOKAI_OCC4B_* (loopback llama-server OpenAI API).
     """
     endpoint = local_model_endpoint(model)
     if endpoint == LOCAL_ENDPOINT_DGX1214:
@@ -5534,6 +5707,11 @@ def resolve_local_connection(model: dict) -> tuple[str, str]:
             return (veltraqwen4_base_url(), veltraqwen4_api_key())
         except ValueError as exc:
             raise RuntimeError(f"{VELTRAQWEN4_UNAVAILABLE_MESSAGE} ({exc})") from exc
+    if endpoint == LOCAL_ENDPOINT_OCC4B:
+        try:
+            return (occ4b_base_url(), occ4b_api_key())
+        except ValueError as exc:
+            raise RuntimeError(f"{OCC4B_UNAVAILABLE_MESSAGE} ({exc})") from exc
     return (
         local_llm_base_url(),
         os.environ.get("KOOKAI_LOCAL_LLM_API_KEY", "").strip(),
@@ -5913,6 +6091,8 @@ def run_dsh_local_cli(
             settings_env = dgx1214_dsh_env(env)
         elif endpoint == LOCAL_ENDPOINT_VELTRAQWEN4:
             settings_env = veltraqwen4_dsh_env(env)
+        elif endpoint == LOCAL_ENDPOINT_OCC4B:
+            settings_env = occ4b_dsh_env(env)
         else:
             settings_env = env
         thinking_control = thinking if model.get("capabilities", {}).get("thinking") else None
@@ -6005,7 +6185,7 @@ def run_dsh_local_cli(
         progress_callback=progress_callback,
         history_max_chars=_resolve_local_direct_history_max_chars(endpoint),
         allow_direct_fallback_on_degenerate_max_tokens=(
-            endpoint == LOCAL_ENDPOINT_VELTRAQWEN4 and not image_paths
+            endpoint in {LOCAL_ENDPOINT_VELTRAQWEN4, LOCAL_ENDPOINT_OCC4B} and not image_paths
         ),
     )
 
@@ -6122,6 +6302,7 @@ def run_claude_local_cli(
 
 DEFAULT_LOCAL_DIRECT_HISTORY_CHARS = 24000
 DEFAULT_VELTRAQWEN4_HISTORY_CHARS = 12000
+DEFAULT_OCC4B_HISTORY_CHARS = 24000
 DEFAULT_LOCAL_DIRECT_HISTORY_PAIRS = 10
 LOCAL_DIRECT_HISTORY_CACHE_STRIDE_PAIRS = 3
 
@@ -6138,13 +6319,16 @@ def _resolve_local_direct_history_max_chars(endpoint: str) -> int:
     raw = ""
     if endpoint == LOCAL_ENDPOINT_VELTRAQWEN4:
         raw = str(os.environ.get("KOOKAI_VELTRAQWEN4_HISTORY_CHARS", "") or "").strip()
+    elif endpoint == LOCAL_ENDPOINT_OCC4B:
+        raw = str(os.environ.get("KOOKAI_OCC4B_HISTORY_CHARS", "") or "").strip()
     if not raw:
         raw = str(os.environ.get("KOOKAI_LOCAL_DIRECT_HISTORY_CHARS", "") or "").strip()
-    default_chars = (
-        DEFAULT_VELTRAQWEN4_HISTORY_CHARS
-        if endpoint == LOCAL_ENDPOINT_VELTRAQWEN4
-        else DEFAULT_LOCAL_DIRECT_HISTORY_CHARS
-    )
+    if endpoint == LOCAL_ENDPOINT_VELTRAQWEN4:
+        default_chars = DEFAULT_VELTRAQWEN4_HISTORY_CHARS
+    elif endpoint == LOCAL_ENDPOINT_OCC4B:
+        default_chars = DEFAULT_OCC4B_HISTORY_CHARS
+    else:
+        default_chars = DEFAULT_LOCAL_DIRECT_HISTORY_CHARS
     if not raw:
         return default_chars
     try:
@@ -6257,8 +6441,8 @@ def run_local_llm(message, model_name, conversation_id, workspace,
     # when KOOKAI_VELTRAQWEN4_HARNESS=none/direct.
     endpoint = local_model_endpoint(model)
     use_local_harness = (
-        endpoint != LOCAL_ENDPOINT_VELTRAQWEN4
-        or veltraqwen4_use_harness()
+        (endpoint != LOCAL_ENDPOINT_VELTRAQWEN4 or veltraqwen4_use_harness())
+        and (endpoint != LOCAL_ENDPOINT_OCC4B or occ4b_use_harness())
     )
     if use_local_harness and should_use_claude_local_harness():
         return run_claude_local_cli(
@@ -6469,14 +6653,18 @@ def is_execution_failure(reply_text: Any) -> bool:
     if not isinstance(reply_text, str):
         return True
     clean = reply_text.strip()
+    lower = clean.lower()
     if (
         "CLI Error (Exit Code" in clean
         or clean.startswith("❌ **Execution Error**")
         or clean.startswith("⏱️ **Timeout Error**")
         or "⏱️ **Timeout Error**" in clean
         or "Failed to run `" in clean
-        or "timeout waiting for response" in clean.lower()
-        or "timeout error" in clean.lower()
+        or "timeout waiting for response" in lower
+        or "timeout error" in lower
+        or bool(_UPSTREAM_API_ERROR_PREFIX_RE.match(clean))
+        or "please add a billing payment method at https://dev.meta.ai/billing" in lower
+        or "meta muse spark 1.2 cli response: hello! i am meta muse spark 1.2" in lower
     ):
         return True
     return False
@@ -6517,6 +6705,9 @@ def run_selected_cli(
     # Primary attempt
     primary_failed = False
     primary_error_msg = ""
+    primary_resolved_cid = conversation_id
+    primary_t0 = time.monotonic()
+    primary_elapsed_s = 0.0
     clear_turn_metrics()
     try:
         backend_kwargs = {"cancel_event": cancel_event} if selected_provider == "local" else {}
@@ -6543,23 +6734,41 @@ def run_selected_cli(
             progress_callback,
             **backend_kwargs,
         )
+        primary_elapsed_s = max(0.0, time.monotonic() - primary_t0)
         attempted_providers.add(selected_provider)
+        if resolved_cid:
+            primary_resolved_cid = resolved_cid
         if not is_execution_failure(reply):
+            if selected_provider != "local":
+                record_provider_success(selected_provider, primary_elapsed_s)
             return reply, resolved_cid
         else:
             clear_turn_metrics()
             primary_failed = True
             primary_error_msg = reply
+            if selected_provider != "local":
+                record_provider_failure(
+                    selected_provider,
+                    primary_error_msg,
+                    latency_sec=primary_elapsed_s,
+                )
     except AgentCommandCancelled:
         clear_turn_metrics()
         raise
     except Exception as exc:
+        primary_elapsed_s = max(0.0, time.monotonic() - primary_t0)
         clear_turn_metrics()
         if cancel_event and cancel_event.is_set():
             raise AgentCommandCancelled("Prompt execution was cancelled by user")
         primary_failed = True
         primary_error_msg = f"❌ **Execution Error**: {str(exc)}"
         attempted_providers.add(selected_provider)
+        if selected_provider != "local":
+            record_provider_failure(
+                selected_provider,
+                primary_error_msg,
+                latency_sec=primary_elapsed_s,
+            )
 
     if cancel_event and cancel_event.is_set():
         raise AgentCommandCancelled("Prompt execution was cancelled by user")
@@ -6567,22 +6776,39 @@ def run_selected_cli(
     if primary_failed and selected_provider == "local":
         return primary_error_msg, conversation_id
 
+    if (
+        primary_failed
+        and FAILOVER_MAX_PRIMARY_ELAPSED_SECONDS > 0
+        and primary_elapsed_s >= FAILOVER_MAX_PRIMARY_ELAPSED_SECONDS
+    ):
+        logging.warning(
+            f"Primary provider '{selected_provider}' failed after {primary_elapsed_s:.1f}s "
+            f"(>= {FAILOVER_MAX_PRIMARY_ELAPSED_SECONDS:.0f}s long-run threshold). "
+            "Skipping automatic cross-provider failover to avoid replaying a long-running task from scratch."
+        )
+        return primary_error_msg, primary_resolved_cid or conversation_id
+
     if primary_failed:
         logging.warning(
             f"Primary provider '{selected_provider}' failed ({primary_error_msg[:200]}). Triggering automatic provider failover..."
         )
-        failover_candidates = [
+        raw_candidates = [
             p for p in PROVIDER_FAILOVER_ORDER if p not in attempted_providers
         ]
+        available_candidates: list[str] = []
+        for candidate_prov in raw_candidates:
+            if not is_provider_available(candidate_prov):
+                logging.info(
+                    f"Fallback provider '{candidate_prov}' is not installed/available. Skipping."
+                )
+                continue
+            available_candidates.append(candidate_prov)
+
+        failover_candidates = get_prioritized_providers(available_candidates)
 
         for fallback_prov in failover_candidates:
             if cancel_event and cancel_event.is_set():
                 raise AgentCommandCancelled("Prompt execution was cancelled by user")
-            if not is_provider_available(fallback_prov):
-                logging.info(
-                    f"Fallback provider '{fallback_prov}' is not installed/available. Skipping."
-                )
-                continue
 
             fallback_model = DEFAULT_PROVIDER_MODELS.get(
                 fallback_prov, "Gemini 4 Argon (High)"
@@ -6595,6 +6821,7 @@ def run_selected_cli(
                 )
 
             clear_turn_metrics()
+            fb_t0 = time.monotonic()
             try:
                 fb_reply, fb_cid = _invoke_provider_backend(
                     fallback_prov,
@@ -6609,8 +6836,10 @@ def run_selected_cli(
                     image_paths,
                     progress_callback,
                 )
+                fb_elapsed_s = max(0.0, time.monotonic() - fb_t0)
                 attempted_providers.add(fallback_prov)
                 if not is_execution_failure(fb_reply):
+                    record_provider_success(fallback_prov, fb_elapsed_s)
                     notice = (
                         f"⚠️ *[Automatic Failover: Provider **{selected_provider}** encountered an error or was unavailable. "
                         f"Successfully failed over to **{fallback_prov}** ({fallback_model})]*\n\n"
@@ -6618,14 +6847,25 @@ def run_selected_cli(
                     return notice + fb_reply, fb_cid
                 else:
                     clear_turn_metrics()
+                    record_provider_failure(
+                        fallback_prov,
+                        fb_reply,
+                        latency_sec=fb_elapsed_s,
+                    )
                     logging.warning(f"Fallback provider '{fallback_prov}' also failed.")
             except AgentCommandCancelled:
                 clear_turn_metrics()
                 raise
             except Exception as fb_exc:
+                fb_elapsed_s = max(0.0, time.monotonic() - fb_t0)
                 clear_turn_metrics()
                 if cancel_event and cancel_event.is_set():
                     raise AgentCommandCancelled("Prompt execution was cancelled by user")
+                record_provider_failure(
+                    fallback_prov,
+                    str(fb_exc),
+                    latency_sec=fb_elapsed_s,
+                )
                 logging.warning(
                     f"Fallback provider '{fallback_prov}' exception: {fb_exc}"
                 )
@@ -6635,7 +6875,7 @@ def run_selected_cli(
         raise AgentCommandCancelled("Prompt execution was cancelled by user")
 
     # If all failovers fail or none available, return the primary error message
-    return primary_error_msg, conversation_id
+    return primary_error_msg, primary_resolved_cid or conversation_id
 
 
 
@@ -9673,5 +9913,27 @@ async def get_named_media(filename: str, path: str, request: Request):
 # Serve static files
 app.mount("/", StaticFiles(directory="static", html=True), name="static")
 
+def _is_tcp_port_bindable(host: str = "0.0.0.0", port: int = 8080) -> bool:
+    """Return False immediately if `host:port` is already occupied, before spawning tunnels."""
+    import socket as _socket
+
+    sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    try:
+        if hasattr(_socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
 if __name__ == "__main__":
+    if not AGY_RELOAD and not _is_tcp_port_bindable("0.0.0.0", 8080):
+        logging.error(
+            "Port 8080 is already in use (another KookAI server is already running on http://127.0.0.1:8080). "
+            "Run run_server.bat to replace the running instance, or stop the existing process first."
+        )
+        raise SystemExit(1)
     uvicorn.run("main:app", host="0.0.0.0", port=8080, reload=AGY_RELOAD)

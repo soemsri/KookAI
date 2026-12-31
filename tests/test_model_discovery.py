@@ -120,6 +120,94 @@ class ModelDiscoveryTests(unittest.TestCase):
             self.assertEqual(model_discovery.discover_codex_live_models(), [])
         self.assertTrue(model_discovery.discover_codex_models(cache_path="/nonexistent"))
 
+    def test_astra_efforts_round_trip_from_cache_and_live_listing_to_codex(self):
+        levels = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        labels = ["Light", "Medium", "High", "Extra High", "Max", "Ultra", "Persistent"]
+        slug = "gpt-6.3-astra"
+        cached = model_discovery.parse_codex_cache_entry({
+            "slug": slug, "supported_reasoning_levels": [{"effort": e} for e in levels],
+        })
+        replies = {"models": {"result": {"data": [{
+            "model": slug, "displayName": "GPT-6.3-Astra",
+            "supportedReasoningEfforts": [{"reasoningEffort": e} for e in levels],
+        }]}}}
+        with mock.patch.object(codex_backend, "_codex_app_server_exchange", return_value=replies):
+            live, = model_discovery.discover_codex_live_models()
+        self.assertEqual(cached["capabilities"]["effort"], labels)
+        self.assertEqual(live["capabilities"]["effort"], labels)
+        codex_backend.configure_codex_catalog([live])
+        for label, level in zip(labels, levels):
+            with self.subTest(level=level):
+                command = codex_backend.build_codex_command(
+                    "codex", "test", live["id"], effort=label, conversation_id="codex_test",
+                )
+                self.assertIn(slug, command)
+                self.assertIn(f"model_reasoning_effort={level}", command)
+                self.assertEqual("features.multi_agent=true" in command, level == "ultra")
+
+    def test_codex_max_does_not_imply_ultra_or_persistent(self):
+        model = model_discovery.parse_codex_cache_entry({
+            "slug": "gpt-max-only", "supported_reasoning_levels": [{"effort": "max"}],
+        })
+        self.assertEqual(model["capabilities"]["effort"], ["Max"])
+        codex_backend.configure_codex_catalog([model])
+        for unsupported in ("Ultra", "Persistent"):
+            with self.assertRaisesRegex(ValueError, "not supported by Codex model"):
+                codex_backend.normalize_codex_effort(unsupported, model["cli_model"])
+
+    def test_incomplete_discovery_does_not_downgrade_existing_astra_efforts(self):
+        entry = {"slug": "gpt-6.3-astra"}
+        previous = model_discovery.parse_codex_cache_entry({
+            **entry, "supported_reasoning_levels": [
+                {"effort": e} for e in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+            ],
+        })
+        incomplete = model_discovery.parse_codex_cache_entry(entry)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            model_discovery, "discover_all_models", return_value=[incomplete],
+        ):
+            path = os.path.join(directory, "models.json")
+            saved = save_model_catalog(path, {
+                "schema_version": 1, "catalog_version": "current",
+                "default_model": previous["id"], "models": [previous],
+            })
+            self.assertEqual(model_discovery.sync_model_catalog(path, force=True), (saved, False))
+
+    def test_sync_repairs_existing_astra_efforts_once_without_replacing_custom_settings(self):
+        def model(slug, efforts):
+            return model_discovery.parse_codex_cache_entry({
+                "slug": slug, "supported_reasoning_levels": [{"effort": e} for e in efforts],
+            })
+
+        slug = "gpt-6.3-astra"
+        base = ["low", "medium", "high", "xhigh"]
+        stored = model(slug, base + ["ultra"])
+        stored["label"] = "My Astra"
+        stored["capabilities"]["speed"] = ["Standard", "Fast"]
+        other = model("gpt-6.2-astra", base + ["ultra"])
+        candidates = [
+            model(slug, base + ["max", "ultra"]),
+            model(slug, base + ["max", "ultra", "persistent"]),
+            model("gpt-6.2-astra", base + ["max", "ultra"]),
+        ]
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            model_discovery, "discover_all_models", return_value=candidates,
+        ):
+            path = os.path.join(directory, "models.json")
+            save_model_catalog(path, {
+                "schema_version": 1, "catalog_version": "old",
+                "default_model": stored["id"], "models": [stored, other],
+            })
+            updated, changed = model_discovery.sync_model_catalog(path, force=True)
+            self.assertTrue(changed)
+            self.assertNotEqual(updated["catalog_version"], "old")
+            stored["capabilities"]["effort"] = ["Light", "Medium", "High", "Extra High", "Max", "Ultra", "Persistent"]
+            self.assertEqual(load_model_catalog(path)["models"], [stored, other])
+            self.assertEqual(model_discovery.sync_model_catalog(path, force=True), (updated, False))
+            stored["capabilities"]["effort"] = ["Medium", "High"]
+            custom = save_model_catalog(path, {**updated, "models": [stored, other]})
+            self.assertEqual(model_discovery.sync_model_catalog(path, force=True), (custom, False))
+
     def test_codex_live_listing_follows_cursor_without_inventing_efforts(self):
         replies = [
             {"models": {"result": {"data": [{"model": "gpt-first"}], "nextCursor": "page2"}}},

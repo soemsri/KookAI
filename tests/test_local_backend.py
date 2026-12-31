@@ -331,8 +331,10 @@ class LocalChatIntegrationTests(unittest.TestCase):
         catalog = {'schema_version': 1, 'catalog_version': 'test', 'default_model': 'cloud', 'models': [
             {'id': 'cloud', 'provider': 'agy', 'enabled': True},
             {'id': 'local-test', 'provider': 'local', 'enabled': True}]}
+        # The cooldown only applies to a previously synced path. Stub the
+        # worker itself so a cold test cannot write the host's real catalog.
         with patch.object(main, 'load_runtime_model_catalog', side_effect=lambda: json.loads(json.dumps(catalog))), \
-             patch.object(main, '_last_models_sync_check_time', float('inf')):
+             patch.object(main, 'model_catalog_sync_task', return_value=None):
             req = SimpleNamespace(headers={}, query_params={}, client=SimpleNamespace(host='127.0.0.1'))
             legacy = json.loads(asyncio.run(main.get_models(req)).body)
             current = json.loads(asyncio.run(main.get_models(req, include_local=True)).body)

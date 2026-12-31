@@ -46,14 +46,19 @@ CODEX_MODEL_MAP = {
     "5.4 Mini": "gpt-5.4-mini",
 }
 
+CODEX_EFFORT_LABELS = {
+    "low": "Light",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra High",
+    "max": "Max",
+    "ultra": "Ultra",
+    "persistent": "Persistent",
+}
 CODEX_EFFORT_MAP = {
-    "light": "low",
-    "low": "low",
-    "medium": "medium",
-    "high": "high",
-    "extra high": "xhigh",
-    "xhigh": "xhigh",
-    "ultra": "ultra",
+    alias: level
+    for level, label in CODEX_EFFORT_LABELS.items()
+    for alias in (level, label.lower())
 }
 
 CODEX_SPEED_MAP = {
@@ -234,13 +239,7 @@ def normalize_codex_effort(
     cli_value = CODEX_EFFORT_MAP.get(display_value.lower())
     if not cli_value:
         raise ValueError(f"Unsupported Codex effort: {display_value}")
-    canonical_display = {
-        "low": "Light",
-        "medium": "Medium",
-        "high": "High",
-        "xhigh": "Extra High",
-        "ultra": "Ultra",
-    }[cli_value]
+    canonical_display = CODEX_EFFORT_LABELS[cli_value]
     if model_name:
         display_model = next(
             (name for name, slug in CODEX_MODEL_MAP.items() if model_name in {name, slug}),

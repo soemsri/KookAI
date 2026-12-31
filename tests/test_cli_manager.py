@@ -84,10 +84,60 @@ class AgentCommandTimeoutTests(unittest.TestCase):
         self.assertIn("parent finished", result.stdout)
         self.assertLess(elapsed, 0.75)
 
+    def test_activity_probe_keeps_silent_agy_command_alive_while_transcript_updates(self):
+        with tempfile.TemporaryDirectory() as temp_cli_dir:
+            cid = "6628f9e7-eebd-4551-bb53-ffc98345b199"
+            logs_dir = os.path.join(
+                temp_cli_dir, "brain", cid, ".system_generated", "logs"
+            )
+            os.makedirs(logs_dir, exist_ok=True)
+            transcript_path = os.path.join(logs_dir, "transcript.jsonl")
+            launch_wall = time.time()
+            script = (
+                "import time, sys\n"
+                f"p = {transcript_path!r}\n"
+                "for idx in range(7):\n"
+                "    with open(p, 'a', encoding='utf-8') as f:\n"
+                "        f.write(f'{{\"step_index\": {idx}}}\\n')\n"
+                "    time.sleep(0.035)\n"
+                "print('completed long task', flush=True)\n"
+            )
+            with mock.patch.object(main, "ALL_ANTIGRAVITY_CLI_DIRS", [temp_cli_dir]):
+                probe = main._make_agy_disk_activity_probe(
+                    ["agy", "--conversation", cid, "--continue"],
+                    launch_wall,
+                )
+                result = main.run_agent_command(
+                    [sys.executable, "-u", "-c", script],
+                    os.getcwd(),
+                    timeout=0.09,
+                    max_runtime=0,
+                    activity_probe=probe,
+                )
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("completed long task", result.stdout)
+
+            # Once transcript activity stops completely, idle timeout must still trigger.
+            with mock.patch.object(main, "ALL_ANTIGRAVITY_CLI_DIRS", [temp_cli_dir]):
+                frozen_probe = main._make_agy_disk_activity_probe(
+                    ["agy", "--conversation", cid, "--continue"],
+                    time.time() + 1.0,
+                )
+                with self.assertRaises(main.AgentCommandTimeout) as ctx:
+                    main.run_agent_command(
+                        [sys.executable, "-c", "import time; time.sleep(1)"],
+                        os.getcwd(),
+                        timeout=0.06,
+                        max_runtime=0,
+                        activity_probe=frozen_probe,
+                    )
+                self.assertEqual(ctx.exception.reason, "idle")
+
 
 class CliManagerTests(unittest.TestCase):
     def setUp(self):
         cli_manager._runtime_state.clear()
+        cli_manager.reset_provider_health_metrics()
         with cli_manager._probe_cache_lock:
             cli_manager._probe_version_cache.clear()
 
@@ -283,6 +333,9 @@ class CliManagerTests(unittest.TestCase):
 
 
 class CliApiTests(unittest.TestCase):
+    def setUp(self):
+        cli_manager.reset_provider_health_metrics()
+
     @staticmethod
     def request(host):
         return SimpleNamespace(
@@ -721,6 +774,147 @@ class CliApiTests(unittest.TestCase):
             self.assertEqual([item["id"] for item in results], ["codex", "claude", "qwen"])
         finally:
             os.unlink(req_path)
+
+    def test_agy_print_timeout_defaults_to_zero_without_30m_cutoff(self):
+        self.assertEqual(main.AGY_PRINT_TIMEOUT, "0")
+
+    def test_is_execution_failure_detects_upstream_api_402_and_muse_stub(self):
+        self.assertTrue(
+            main.is_execution_failure(
+                "[Meta API Error 402]: Billing verification failed. Billing Issue."
+            )
+        )
+        self.assertTrue(
+            main.is_execution_failure(
+                "Note: To enable cloud completions, please add a billing payment method at https://dev.meta.ai/billing"
+            )
+        )
+
+    def test_run_selected_cli_rejects_muse_402_failover_and_trips_health_circuit(self):
+        def mock_invoke(
+            prov,
+            prov_model,
+            message,
+            conversation_id,
+            target,
+            workspace,
+            effort,
+            speed,
+            thinking,
+            image_paths,
+            progress_callback,
+        ):
+            if prov == "agy":
+                return (
+                    "⚠️ **agy CLI Error (Exit Code 1)**\n\n```\nError: backend unavailable\n```",
+                    conversation_id,
+                )
+            if prov == "muse":
+                return (
+                    "[Meta API Error 402]: Billing verification failed. Billing Issue.",
+                    "muse_muse_session_123",
+                )
+            if prov == "deepseek":
+                return ("Recovered via DeepSeek", "deepseek_ok_1")
+            return ("❌ **Execution Error**: Unavailable", conversation_id)
+
+        with (
+            mock.patch.object(main, "_invoke_provider_backend", side_effect=mock_invoke),
+            mock.patch.object(
+                main,
+                "is_provider_available",
+                side_effect=lambda p: p in {"agy", "muse", "deepseek"},
+            ),
+        ):
+            reply, cid = main.run_selected_cli(
+                message="Quick prompt",
+                model_ui_name="Gemini 4 Carbon (High)",
+                conversation_id="agy-orig-cid",
+                target="Real",
+                workspace="TornRacing",
+                provider="agy",
+            )
+
+        self.assertNotIn("failed over to **muse**", reply)
+        self.assertNotEqual(cid, "muse_muse_session_123")
+        self.assertIn("failed over to **deepseek**", reply)
+        self.assertEqual(cid, "deepseek_ok_1")
+        self.assertTrue(cli_manager.is_provider_circuit_open("muse"))
+        # Healthy candidates sort ahead of 402-tripped muse without deadlocking.
+        ranked = cli_manager.get_prioritized_providers(["muse", "deepseek", "xai"])
+        self.assertEqual(ranked[-1], "muse")
+
+    def test_run_selected_cli_skips_blind_failover_after_long_running_primary_turn(self):
+        invocations = []
+
+        def mock_invoke(
+            prov,
+            prov_model,
+            message,
+            conversation_id,
+            target,
+            workspace,
+            effort,
+            speed,
+            thinking,
+            image_paths,
+            progress_callback,
+        ):
+            invocations.append(prov)
+            time.sleep(0.06)
+            return (
+                "⏱️ **Timeout Error**: The `agy` CLI produced no output for 1800 seconds and was stopped because it may be stuck.",
+                "6628f9e7-eebd-4551-bb53-ffc98345b199",
+            )
+
+        with (
+            mock.patch.object(main, "FAILOVER_MAX_PRIMARY_ELAPSED_SECONDS", 0.03),
+            mock.patch.object(main, "_invoke_provider_backend", side_effect=mock_invoke),
+            mock.patch.object(main, "is_provider_available", return_value=True),
+        ):
+            reply, cid = main.run_selected_cli(
+                message="ฉากสนามหลวงเอาธงชาติไทยกับธงสีฟ้าออก",
+                model_ui_name="Gemini 4 Carbon (High)",
+                conversation_id="6628f9e7-eebd-4551-bb53-ffc98345b199",
+                target="Real",
+                workspace="TornRacing",
+                provider="agy",
+            )
+
+        self.assertEqual(invocations, ["agy"])
+        self.assertNotIn("Automatic Failover", reply)
+        self.assertIn("Timeout Error", reply)
+        self.assertEqual(cid, "6628f9e7-eebd-4551-bb53-ffc98345b199")
+
+    def test_run_agy_cli_skips_duplicate_retry_after_long_running_turn(self):
+        calls = []
+
+        def mock_run_command(cmd, cwd_path, timeout=600, progress_callback=None):
+            calls.append(list(cmd))
+            time.sleep(0.06)
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="Error: print timeout exceeded after 30m"
+            )
+
+        with (
+            mock.patch.object(main, "AGY_RECOVERY_MAX_ELAPSED_SECONDS", 0.03),
+            mock.patch.object(main, "get_existing_db_ids", return_value={"conv-existing"}),
+            mock.patch.object(main, "get_conversation_project", return_value="TornRacing"),
+            mock.patch.object(main, "run_agy_command", side_effect=mock_run_command),
+            mock.patch.object(main, "kill_processes_locking_db") as mock_kill,
+        ):
+            reply, cid = main.run_agy_cli(
+                message="ฉากสนามหลวงเอาธงชาติไทยกับธงสีฟ้าออก",
+                model_ui_name="Gemini 4 Carbon (High)",
+                conversation_id="conv-existing",
+                target="Real",
+                workspace="TornRacing",
+            )
+
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(mock_kill.called)
+        self.assertEqual(cid, "conv-existing")
+        self.assertIn("agy CLI Error", reply)
 
 
 if __name__ == "__main__":

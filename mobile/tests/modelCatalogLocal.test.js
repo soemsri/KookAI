@@ -269,17 +269,15 @@ function loadChatScreenWiring() {
   assert.equal(typeof catalogToModelOptions, 'function', 'catalogToModelOptions did not evaluate to a function');
 
   // --- real helpers: getModelOption / isCodexModel / isClaudeModel / isXaiModel / isMuseModel / showsClaudeStyleControls ---
-  const helpersStart = source.indexOf('const getModelOption = (modelName: string)');
-  assert.ok(helpersStart >= 0, 'ChatScreen anchor missing: getModelOption declaration');
-  const helpersEnd = source.indexOf('const getClaudeEfforts = (modelName: string)', helpersStart);
-  assert.ok(helpersEnd > helpersStart, 'ChatScreen anchor missing: getClaudeEfforts after helpers');
-  const helpersSource = source.slice(helpersStart, helpersEnd).trimEnd();
+  const helpersEnd = source.indexOf('const getCodexSpeeds = (modelName: string)', mappingEnd);
+  assert.ok(helpersEnd > mappingEnd, 'ChatScreen anchor missing: getCodexSpeeds after helpers');
+  const helpersSource = source.slice(mappingEnd, helpersEnd).trimEnd();
   const helpersJs = transpile(helpersSource + '\n', 'chatScreenHelpers.ts');
   const createHelpers = (modelsList) => {
     try {
       return new Function(
         'activeModelsList',
-        helpersJs + '\n;return { getModelOption, isCodexModel, isClaudeModel, isXaiModel, isMuseModel, usesClaudeStyleControls, showsClaudeStyleControls };',
+        helpersJs + '\n;return { getModelOption, getCodexEfforts, resolveCodexEffort, isCodexModel, isClaudeModel, isXaiModel, isMuseModel, usesClaudeStyleControls, showsClaudeStyleControls };',
       )(modelsList);
     } catch (error) {
       throw new Error(`could not evaluate ChatScreen helpers: ${error.message}`);
@@ -425,6 +423,20 @@ async function runFixtureChecks(isModelCatalog, wiring) {
     });
     assert.equal(dgx.desc, DGX_DESCRIPTION);
     assert.equal(dgx.claudeEfforts.length, 0);
+  });
+
+  await test('Codex: Astra 6.3 offers Max, Ultra and Persistent independently of other models', () => {
+    const template = fixture.models.find((model) => model.provider === 'codex');
+    const levels = ['Light', 'Medium', 'High', 'Extra High', 'Max', 'Ultra', 'Persistent'];
+    const models = [levels, levels.slice(0, 5)].map((effort, index) => ({
+      ...template, id: index ? 'Max only' : '6.3 Astra', capabilities: { ...template.capabilities, effort },
+    }));
+    const helpers = wiring.createHelpers(wiring.catalogToModelOptions({ ...fixture, models }));
+    assert.deepEqual(helpers.getCodexEfforts('6.3 Astra').map((item) => item.value), levels);
+    assert.deepEqual(helpers.getCodexEfforts('Max only').map((item) => item.value), levels.slice(0, 5));
+    assert.equal(helpers.resolveCodexEffort('6.3 Astra', 'Persistent'), 'Persistent');
+    assert.equal(helpers.resolveCodexEffort('Max only', 'Persistent'), 'Medium');
+    assert.equal(helpers.resolveCodexEffort('Max only', 'Max'), 'Max');
   });
 
   await test('mapping: Qwen4 local -> provider=local, supportsLocalThinking=true, usageBucket=local, value/label from real catalogToModelOptions', () => {

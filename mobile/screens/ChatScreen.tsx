@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { StyleSheet, Text, View, TextInput, TouchableOpacity, ScrollView, ActivityIndicator, Alert, KeyboardAvoidingView, Platform, StatusBar, Animated, useColorScheme, Modal, Vibration, Easing, Keyboard, Image, Linking, Switch, AppState } from 'react-native';
+import { StyleSheet, Text, View, TextInput, TouchableOpacity, ScrollView, ActivityIndicator, Alert, KeyboardAvoidingView, Platform, StatusBar, Animated, useColorScheme, Modal, Vibration, Easing, Keyboard, Image, Linking, Switch, AppState, PanResponder } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import * as SecureStore from 'expo-secure-store';
@@ -32,7 +32,7 @@ import {
   isValidResponseMetrics,
   ResponseMetrics,
 } from '../utils/responseMetrics';
-import Svg, { Circle } from 'react-native-svg';
+import Svg, { Circle, Path } from 'react-native-svg';
 import * as DocumentPicker from 'expo-document-picker';
 import { useEvent, useEventListener } from 'expo';
 import { VideoView, useVideoPlayer } from 'expo-video';
@@ -135,7 +135,7 @@ interface HarnessProfile {
 type SettingsTab = 'general' | 'diagnostics';
 type ThemeMode = 'system' | 'light' | 'dark';
 type AgentProvider = 'agy' | 'codex' | 'claude' | 'kimi' | 'xai' | 'muse' | 'deepseek' | 'zai' | 'local';
-type CodexEffort = 'Light' | 'Medium' | 'High' | 'Extra High' | 'Ultra';
+type CodexEffort = 'Light' | 'Medium' | 'High' | 'Extra High' | 'Max' | 'Ultra' | 'Persistent';
 type CodexSpeed = 'Standard' | 'Fast';
 type ClaudeEffort = 'Low' | 'Medium' | 'High' | 'Extra' | 'Max';
 type UsageBucketKey = 'gemini' | 'claude' | 'gpt' | 'xai' | 'muse' | 'deepseek' | 'zai' | 'local';
@@ -150,6 +150,7 @@ interface ModelOption {
   badge?: string;
   usageBucket?: UsageBucketKey;
   supportsUltra?: boolean;
+  codexEfforts?: string[];
   supportsFast?: boolean;
   supportsClaudeEffort?: boolean;
   supportsClaudeExtra?: boolean;
@@ -274,6 +275,7 @@ const catalogToModelOptions = (catalog: ModelCatalog): ModelOption[] => (
       badge: model.badge,
       usageBucket: model.usage_bucket,
       supportsUltra: model.capabilities.effort.includes('Ultra'),
+      codexEfforts: model.provider === 'codex' ? model.capabilities.effort : undefined,
       supportsFast: model.capabilities.speed.includes('Fast'),
       supportsClaudeEffort: ['claude', 'xai', 'muse'].includes(model.provider) && model.capabilities.effort.length > 0,
       supportsClaudeExtra: model.capabilities.effort.includes('Extra'),
@@ -287,8 +289,10 @@ const codexEffortList: { value: CodexEffort; desc: string }[] = [
   { value: "Light", desc: "Quick, well-scoped tasks" },
   { value: "Medium", desc: "Balanced speed and depth" },
   { value: "High", desc: "Difficult multi-step tasks" },
-  { value: "Extra High", desc: "Maximum single-agent reasoning" },
+  { value: "Extra High", desc: "Deep reasoning for complex tasks" },
+  { value: "Max", desc: "Maximum reasoning for the hardest problems" },
   { value: "Ultra", desc: "Parallel subagents for complex work" },
+  { value: "Persistent", desc: "Keep working on long-running tasks" },
 ];
 
 const codexSpeedList: { value: CodexSpeed; desc: string }[] = [
@@ -332,11 +336,22 @@ const getClaudeEfforts = (modelName: string) => {
     ? claudeEffortList
     : claudeEffortList.filter((item) => item.value !== "Extra");
 };
-const getCodexEfforts = (modelName: string) => (
-  getModelOption(modelName)?.supportsUltra
-    ? codexEffortList
-    : codexEffortList.filter((item) => item.value !== "Ultra")
-);
+const getCodexEfforts = (modelName: string) => {
+  const model = getModelOption(modelName);
+  if (model?.provider !== 'codex') return [];
+  if (model.codexEfforts) {
+    return codexEffortList.filter((item) => model.codexEfforts?.includes(item.value));
+  }
+  // Offline fallback models only advertise the original levels.
+  return codexEffortList.filter(({ value }) =>
+    value !== 'Persistent' && value !== 'Max' && (value !== 'Ultra' || model.supportsUltra)
+  );
+};
+const resolveCodexEffort = (modelName: string, preferred: CodexEffort): CodexEffort => {
+  const choices = getCodexEfforts(modelName);
+  if (!choices.length || choices.some(({ value }) => value === preferred)) return preferred;
+  return choices.some(({ value }) => value === 'Medium') ? 'Medium' : choices[0].value;
+};
 const getCodexSpeeds = (modelName: string) => (
   getModelOption(modelName)?.supportsFast
     ? codexSpeedList
@@ -677,6 +692,17 @@ const getBadgeStyles = (modelName: string, isDark: boolean) => {
 };
 
 const VideoPlayerView = ({ url, authToken }: { url: string; authToken?: string }) => {
+  const videoViewRef = useRef<VideoView>(null);
+  const lastFullscreenPressAtRef = useRef(0);
+  const videoTouchGuard = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onPanResponderTerminationRequest: () => true,
+        onShouldBlockNativeResponder: () => false,
+      }),
+    [],
+  );
   const source = React.useMemo(() => ({
     uri: url,
     contentType: 'progressive' as const,
@@ -699,6 +725,10 @@ const VideoPlayerView = ({ url, authToken }: { url: string; authToken?: string }
   const isPlaying = playingEvent?.isPlaying ?? player.playing;
   const playerError = statusEvent?.error?.message;
   const [hasReady, setHasReady] = useState(false);
+
+  useEffect(() => {
+    setHasReady(false);
+  }, [url]);
 
   useEffect(() => {
     if (status === 'readyToPlay') {
@@ -733,12 +763,31 @@ const VideoPlayerView = ({ url, authToken }: { url: string; authToken?: string }
     }
   };
 
+  const enterFullscreen = async () => {
+    const view = videoViewRef.current;
+    if (!view) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastFullscreenPressAtRef.current < 600) {
+      return;
+    }
+    lastFullscreenPressAtRef.current = now;
+    try {
+      await view.enterFullscreen();
+    } catch {
+      lastFullscreenPressAtRef.current = 0;
+    }
+  };
+
   // Only show the loading spinner during initial load before reaching readyToPlay
   const isLoading = status === 'loading' || (status === 'idle' && !hasReady);
+  const canControlVideo = (hasReady || status === 'readyToPlay') && status !== 'error';
 
   return (
-    <View style={styles.videoContainer}>
+    <View style={styles.videoContainer} {...videoTouchGuard.panHandlers}>
       <VideoView
+        ref={videoViewRef}
         player={player}
         style={styles.videoPlayer}
         nativeControls
@@ -746,6 +795,12 @@ const VideoPlayerView = ({ url, authToken }: { url: string; authToken?: string }
         fullscreenOptions={{ enable: true }}
         playsInline
         surfaceType={Platform.OS === 'android' ? 'textureView' : undefined}
+        onFullscreenEnter={() => {
+          lastFullscreenPressAtRef.current = Date.now();
+        }}
+        onFullscreenExit={() => {
+          lastFullscreenPressAtRef.current = 0;
+        }}
       />
       {isLoading && (
         <View style={styles.videoStatusOverlay} pointerEvents="none">
@@ -763,20 +818,53 @@ const VideoPlayerView = ({ url, authToken }: { url: string; authToken?: string }
         </View>
       )}
       {!isPlaying && !isLoading && status !== 'error' && (
-        <TouchableOpacity
-          style={styles.videoCenterPlayOverlay}
-          activeOpacity={0.8}
-          onPress={togglePlayback}
-        >
-          <View style={styles.videoCenterPlayButton}>
-            <Text style={styles.videoCenterPlayIcon}>▶</Text>
+        <>
+          <View style={styles.videoPausedScrim} pointerEvents="none" />
+          <View style={styles.videoCenterPlayOverlay} pointerEvents="box-none">
+            <TouchableOpacity
+              style={styles.videoCenterPlayButton}
+              activeOpacity={0.8}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              accessibilityRole="button"
+              accessibilityLabel="เล่นวิดีโอ"
+              onPress={togglePlayback}
+            >
+              <Text style={styles.videoCenterPlayIcon}>▶</Text>
+            </TouchableOpacity>
           </View>
-        </TouchableOpacity>
+        </>
       )}
-      {hasReady && status !== 'error' && (
-        <TouchableOpacity style={styles.videoDirectPlayButton} onPress={togglePlayback}>
-          <Text style={styles.videoRetryButtonText}>{isPlaying ? 'หยุดชั่วคราว' : 'เล่นวิดีโอ'}</Text>
-        </TouchableOpacity>
+      {canControlVideo && (
+        <View style={styles.videoTopControlsRow} pointerEvents="box-none">
+          <TouchableOpacity
+            style={styles.videoDirectPlayButton}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel={isPlaying ? 'หยุดชั่วคราว' : 'เล่นวิดีโอ'}
+            onPress={togglePlayback}
+          >
+            <Text style={styles.videoRetryButtonText}>{isPlaying ? 'หยุดชั่วคราว' : 'เล่นวิดีโอ'}</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.videoFullscreenButton}
+            activeOpacity={0.85}
+            hitSlop={{ top: 6, bottom: 6, left: 4, right: 6 }}
+            accessibilityRole="button"
+            accessibilityLabel="ขยายวิดีโอเต็มจอ"
+            onPress={() => void enterFullscreen()}
+          >
+            <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
+              <Path
+                d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"
+                stroke="#ffffff"
+                strokeWidth={2.2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </Svg>
+            <Text style={styles.videoRetryButtonText}>เต็มจอ</Text>
+          </TouchableOpacity>
+        </View>
       )}
     </View>
   );
@@ -1393,7 +1481,8 @@ const [modelsList, setModelsList] = useState<ModelOption[]>(FALLBACK_MODELS);
 const [modelUsage, setModelUsage] = useState<ModelUsage>({});
 const [modelCatalogVersion, setModelCatalogVersion] = useState('built-in');
 const [selectedModel, setSelectedModel] = useState("Gemini 4 Argon (High)");
-const [selectedCodexEffort, setSelectedCodexEffort] = useState<CodexEffort>("Medium");
+const [preferredCodexEffort, setSelectedCodexEffort] = useState<CodexEffort>("Medium");
+const selectedCodexEffort = resolveCodexEffort(selectedModel, preferredCodexEffort);
 const [selectedCodexSpeed, setSelectedCodexSpeed] = useState<CodexSpeed>("Standard");
 const [selectedClaudeEffort, setSelectedClaudeEffort] = useState<ClaudeEffort>("Medium");
 const [selectedClaudeThinking, setSelectedClaudeThinking] = useState(true);
@@ -1655,9 +1744,6 @@ const applySelectedModel = (modelName: string, options?: { recordUsage?: boolean
   if (!nextModel) return;
   const currentProvider = getModelOption(selectedModel)?.provider || 'agy';
 
-  if (!nextModel.supportsUltra && selectedCodexEffort === 'Ultra') {
-    setSelectedCodexEffort('Medium');
-  }
   if (!nextModel.supportsFast && selectedCodexSpeed === 'Fast') {
     setSelectedCodexSpeed('Standard');
   }
@@ -1841,7 +1927,7 @@ useEffect(() => {
       }
       if (
         savedCodexEffort
-        && getCodexEfforts(effectiveModel).some((item) => item.value === savedCodexEffort)
+        && codexEffortList.some((item) => item.value === savedCodexEffort)
       ) {
         setSelectedCodexEffort(savedCodexEffort as CodexEffort);
       }
@@ -2164,9 +2250,7 @@ setIsSettingsModalOpen(true);
 const saveSettings = async () => {
 applySelectedModel(draftSettingsModel, { recordUsage: draftSettingsModel !== selectedModelRef.current });
 const draftModelOption = getModelOption(draftSettingsModel);
-const nextEffort = draftModelOption?.supportsUltra || draftSettingsCodexEffort !== 'Ultra'
-  ? draftSettingsCodexEffort
-  : 'Medium';
+const nextEffort = resolveCodexEffort(draftSettingsModel, draftSettingsCodexEffort);
 const nextSpeed = draftModelOption?.supportsFast || draftSettingsCodexSpeed !== 'Fast'
   ? draftSettingsCodexSpeed
   : 'Standard';
@@ -5317,7 +5401,7 @@ setQueuedPromptList(nextQueue);
                 <Text style={{ color: theme.textSecondary, fontSize: 18 }}>✕</Text>
               </TouchableOpacity>
             </View>
-            <View style={styles.bottomSheetContent}>
+            <ScrollView contentContainerStyle={styles.bottomSheetContent}>
               {(usesClaudeStyleControls(selectedModel) ? getClaudeEfforts(selectedModel) : getCodexEfforts(selectedModel)).map((item) => {
                 const isClaudeEffort = usesClaudeStyleControls(selectedModel);
                 const isActive = isClaudeEffort
@@ -5332,6 +5416,7 @@ setQueuedPromptList(nextQueue);
                         setSelectedClaudeEffort(item.value as ClaudeEffort);
                       } else {
                         setSelectedCodexEffort(item.value as CodexEffort);
+                        SecureStore.setItemAsync(PREFERENCE_KEYS.codexEffort, item.value).catch(() => {});
                       }
                       setIsEffortModalOpen(false);
                     }}
@@ -5344,7 +5429,7 @@ setQueuedPromptList(nextQueue);
                   </TouchableOpacity>
                 );
               })}
-            </View>
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -5731,9 +5816,7 @@ setQueuedPromptList(nextQueue);
                       style={[styles.modalItem, isActive && { backgroundColor: theme.bgActive }]}
                       onPress={() => {
                         setDraftSettingsModel(model.value);
-                        if (!model.supportsUltra && draftSettingsCodexEffort === 'Ultra') {
-                          setDraftSettingsCodexEffort('Medium');
-                        }
+                        setDraftSettingsCodexEffort(resolveCodexEffort(model.value, draftSettingsCodexEffort));
                         if (!model.supportsFast && draftSettingsCodexSpeed === 'Fast') {
                           setDraftSettingsCodexSpeed('Standard');
                         }
@@ -6124,6 +6207,7 @@ const styles = StyleSheet.create({
   },
   videoContainer: {
     width: '100%',
+    minWidth: 220,
     height: 180,
     borderRadius: 8,
     overflow: 'hidden',
@@ -6158,20 +6242,39 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
   },
-  videoDirectPlayButton: {
+  videoTopControlsRow: {
     position: 'absolute',
     top: 10,
     right: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  videoDirectPlayButton: {
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: 8,
     backgroundColor: 'rgba(37, 99, 235, 0.92)',
   },
+  videoFullscreenButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+    backgroundColor: 'rgba(17, 24, 39, 0.84)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.28)',
+  },
+  videoPausedScrim: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'rgba(0, 0, 0, 0.24)',
+  },
   videoCenterPlayOverlay: {
     ...StyleSheet.absoluteFill,
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: 'rgba(0, 0, 0, 0.28)',
   },
   videoCenterPlayButton: {
     width: 60,
